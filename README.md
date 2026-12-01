@@ -1,6 +1,7 @@
 # Convex Azure Blob
 
 [![npm version](https://img.shields.io/npm/v/convex-azure-blob)](https://www.npmjs.com/package/convex-azure-blob)
+[![Convex Component](https://www.convex.dev/components/badge/convex-azure-blob)](https://www.convex.dev/components/convex-azure-blob)
 
 <!-- START: Include on https://convex.dev/components -->
 
