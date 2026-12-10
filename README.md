@@ -122,7 +122,7 @@ export const { generateUploadUrl, syncMetadata, getMetadata, deleteObject } =
       // Throw unless this user may read `key`.
     },
     checkDelete: async (ctx, key) => {
-      // Throw unless this user may delete `key`.
+      // Runs in the delete mutation. Throw unless this user may delete `key`.
     },
     onUpload: async (ctx, blob, upload) => {
       // Runs in an action, once per upload, after the limits are checked.
@@ -337,8 +337,38 @@ await azureBlob.deleteObject(ctx, key);
 ```
 
 This deletes the blob from Azure and its metadata from Convex, and succeeds if
-the blob is already gone. It makes a network request, so it must be called from
-an action.
+the blob is already gone. It works from mutations and actions:
+
+- **In a mutation**, the metadata is removed in the mutation's transaction and
+  the delete from Azure is queued to run once it commits. If the mutation
+  throws, nothing is deleted. Failed attempts are retried with exponential
+  backoff, and a blob written to the key in the meantime is kept (the delete is
+  conditional on the ETag that was synced). This is usually what you want:
+
+  ```ts
+  export const deleteFile = mutation({
+    args: { key: v.string() },
+    handler: async (ctx, args) => {
+      const file = await getOwnedFile(ctx, args.key);
+      await azureBlob.deleteObject(ctx, args.key);
+      await ctx.db.delete("files", file._id); // in the same transaction
+    },
+  });
+  ```
+
+- **In an action**, the blob is deleted from Azure before the call returns, and
+  the call throws (keeping the metadata) if Azure refuses.
+
+A key cannot be given a new upload URL until its queued delete has finished.
+Deletes that fail for good (after about 45 minutes of retries, or if Azure
+refuses the request) are kept for inspection:
+
+```ts
+const { page } = await azureBlob.listFailedDeletes(ctx, paginationOpts);
+// [{ key, attempts, lastError }]
+```
+
+Calling `deleteObject` again for a key retries it.
 
 ## Metadata
 
@@ -394,7 +424,7 @@ npx convex env set AZURE_STORAGE_ENDPOINT http://127.0.0.1:10000/devstoreaccount
   reporting, retry or resume. This suits files up to a few hundred megabytes.
 - **Account key only.** Microsoft Entra ID and managed identities are not
   supported yet.
-- **Deletes and syncs need an action**, because they call Azure.
+- **Syncs need an action**, because they call Azure.
 
 <!-- END: Include on https://convex.dev/components -->
 

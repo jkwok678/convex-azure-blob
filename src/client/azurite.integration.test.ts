@@ -55,6 +55,12 @@ const { api, createTest } = app.defineModules({
         await azureBlob.syncUpload(ctx, args);
       },
     }),
+    deleteNow: app.action({
+      args: { key: v.string() },
+      handler: async (ctx, args) => {
+        await azureBlob.deleteObject(ctx, args.key);
+      },
+    }),
     generateShortLivedUploadUrl: app.mutation({
       args: {},
       handler: async (ctx) => await shortLived.generateUploadUrl(ctx),
@@ -96,6 +102,24 @@ function put(url: string, body: string, type = "text/plain") {
   });
 }
 
+/** Polls `url` while scheduled functions run, until it returns `status`. */
+async function waitForStatus(
+  t: ReturnType<typeof createTest>,
+  url: string,
+  status: number,
+): Promise<number> {
+  const deadline = Date.now() + 10_000;
+  let last = 0;
+  while (last !== status && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await t.finishInProgressScheduledFunctions();
+    const response = await fetch(url);
+    last = response.status;
+    await response.arrayBuffer();
+  }
+  return last;
+}
+
 describe("against Azurite", () => {
   test("browser upload, sync, read and delete", async () => {
     const t = createTest();
@@ -122,11 +146,11 @@ describe("against Azurite", () => {
     expect(read.headers.get("content-type")).toBe("image/png");
     expect(await read.text()).toBe("hello azure");
 
-    await t.action(api.files.deleteObject, { key });
+    await t.action(api.files.deleteNow, { key });
     expect((await fetch(readUrl)).status).toBe(404);
     expect(await t.query(api.files.getMetadata, { key })).toBeNull();
     // Deleting again is not an error.
-    await t.action(api.files.deleteObject, { key });
+    await t.action(api.files.deleteNow, { key });
   });
 
   test("an upload URL creates a blob but cannot overwrite or read it", async () => {
@@ -178,7 +202,7 @@ describe("against Azurite", () => {
     expect((await t.query(api.files.getMetadata, { key }))?.size).toBe(6);
     const readUrl = await t.query(api.files.getUrl, { key });
     expect(await (await fetch(readUrl)).text()).toBe("tricky");
-    await t.action(api.files.deleteObject, { key });
+    await t.action(api.files.deleteNow, { key });
     expect((await fetch(readUrl)).status).toBe(404);
   });
 
@@ -239,6 +263,15 @@ describe("against Azurite", () => {
     await read.text();
   });
 
+  test("a delete from a mutation removes the blob once it commits", async () => {
+    const t = createTest();
+    const key = await t.action(api.files.store, { text: "queued" });
+    const readUrl = await t.query(api.files.getUrl, { key });
+    await t.mutation(api.files.deleteObject, { key });
+    expect(await t.query(api.files.getMetadata, { key })).toBeNull();
+    expect(await waitForStatus(t, readUrl, 404)).toBe(404);
+  });
+
   test("an upload that is never synced is deleted after its URL expires", async () => {
     const t = createTest();
     const { url, key } = await t.mutation(
@@ -250,16 +283,7 @@ describe("against Azurite", () => {
     expect((await fetch(readUrl)).status).toBe(200);
 
     // The cleanup is scheduled for when the URL expires, a second from now.
-    const deadline = Date.now() + 10_000;
-    let status = 200;
-    while (status !== 404 && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      await t.finishInProgressScheduledFunctions();
-      const response = await fetch(readUrl);
-      status = response.status;
-      await response.arrayBuffer();
-    }
-    expect(status).toBe(404);
+    expect(await waitForStatus(t, readUrl, 404)).toBe(404);
   });
 
   test("Azure honours the response headers signed into a read URL", async () => {

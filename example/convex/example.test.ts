@@ -59,6 +59,7 @@ async function upload(
 }
 
 beforeEach(() => {
+  vi.useFakeTimers();
   azure.clear();
   vi.stubGlobal("fetch", fakeFetch);
   vi.stubEnv("AZURE_STORAGE_ACCOUNT", "devstoreaccount1");
@@ -71,6 +72,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -170,13 +172,15 @@ describe("example", () => {
     const bob = t.withIdentity({ tokenIdentifier: "bob" });
     const key = await upload(alice, "fake png bytes", "image/png");
 
-    await expect(bob.action(api.example.deleteImage, { key })).rejects.toThrow(
-      "Not your image",
-    );
+    await expect(
+      bob.mutation(api.example.deleteImage, { key }),
+    ).rejects.toThrow("Not your image");
     expect(azure.size).toBe(1);
 
-    await alice.action(api.example.deleteImage, { key });
-    expect(azure.size).toBe(0);
+    await alice.mutation(api.example.deleteImage, { key });
+    // Gone from the app at once, and from Azure once the queued delete runs.
     expect(await alice.query(api.example.listImages, {})).toEqual([]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(azure.size).toBe(0);
   });
 });

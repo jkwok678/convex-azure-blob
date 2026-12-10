@@ -59,6 +59,25 @@ export const pendingUploadFields = {
   cleanupJobId: v.optional(v.id("_scheduled_functions")),
 };
 
+/** A blob delete that is queued, or that failed for good. */
+export const pendingDeleteFields = {
+  container: v.string(),
+  key: v.string(),
+  /**
+   * The ETag of the blob when the delete was requested, if it was synced.
+   * Sent as `If-Match`, so a blob written to the key since is not deleted.
+   */
+  etag: v.optional(v.string()),
+  /** `failed` once retries run out or Azure refuses for good. */
+  status: v.union(v.literal("pending"), v.literal("failed")),
+  /** How many times the delete has been tried. */
+  attempts: v.number(),
+  /** Why the last attempt failed. */
+  lastError: v.optional(v.string()),
+  /** The scheduled job that makes the next attempt. */
+  jobId: v.optional(v.id("_scheduled_functions")),
+};
+
 export default defineSchema({
   blobs: defineTable(blobFields).index("by_container_and_key", [
     "container",
@@ -68,4 +87,7 @@ export default defineSchema({
     "by_container_and_key",
     ["container", "key"],
   ),
+  pendingDeletes: defineTable(pendingDeleteFields)
+    .index("by_container_and_key", ["container", "key"])
+    .index("by_container_status_and_key", ["container", "status", "key"]),
 });

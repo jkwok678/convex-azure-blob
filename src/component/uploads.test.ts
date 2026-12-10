@@ -36,7 +36,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   vi.stubGlobal("fetch", fetchMock);
-  fetchMock.mockClear();
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async () => new Response(null, { status: 404 }));
 });
 afterEach(() => {
   vi.useRealTimers();

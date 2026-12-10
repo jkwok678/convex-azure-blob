@@ -201,6 +201,27 @@ const { api, createTest } = app.defineModules({
         return await azureBlob.syncMetadata(ctx, args.key);
       },
     }),
+    deleteNow: app.action({
+      args: { key: v.string() },
+      handler: async (ctx, args) => {
+        await azureBlob.deleteObject(ctx, args.key);
+      },
+    }),
+    deleteThenFail: app.mutation({
+      args: { key: v.string() },
+      handler: async (ctx, args) => {
+        await azureBlob.deleteObject(ctx, args.key);
+        throw new Error("Changed my mind");
+      },
+    }),
+    failedDeletes: app.query({
+      args: {},
+      handler: async (ctx) =>
+        await azureBlob.listFailedDeletes(ctx, {
+          numItems: 10,
+          cursor: null,
+        }),
+    }),
     generateUploadUrlFor: app.mutation({
       args: { key: v.string() },
       handler: async (ctx, args) => {
@@ -562,7 +583,7 @@ describe("orphaned uploads", () => {
     const synced = await upload(t);
     await t.action(api.files.sync, { key: synced.key });
     const deleted = await upload(t);
-    await t.action(api.files.deleteObject, { key: deleted.key });
+    await t.mutation(api.files.deleteObject, { key: deleted.key });
     await runScheduled(t);
     expect([...azure.keys()]).toEqual([`/c1/${synced.key}`]);
     expect(requests.filter((r) => r.method === "DELETE")).toHaveLength(1);
@@ -579,7 +600,7 @@ describe("auth checks", () => {
       "Unauthorized",
     );
     await expect(
-      t.action(api.files.deleteObject, { key: "k" }),
+      t.mutation(api.files.deleteObject, { key: "k" }),
     ).rejects.toThrow("Unauthorized");
     expect(requests).toHaveLength(0);
   });
@@ -588,8 +609,9 @@ describe("auth checks", () => {
     const t = asUser();
     await t.action(api.files.store, { text: "keep", key: "locked/a.txt" });
     await expect(
-      t.action(api.files.deleteObject, { key: "locked/a.txt" }),
+      t.mutation(api.files.deleteObject, { key: "locked/a.txt" }),
     ).rejects.toThrow("Locked");
+    await runScheduled(t);
     expect(azure.has("/c1/locked/a.txt")).toBe(true);
   });
 });
@@ -635,10 +657,100 @@ describe("store", () => {
 });
 
 describe("deleteObject", () => {
-  test("deletes the blob and its metadata", async () => {
+  const deletes = () => requests.filter((r) => r.method === "DELETE");
+
+  test("in a mutation, removes the metadata at once and the blob after", async () => {
     const t = asUser();
     const key = await t.action(api.files.store, { text: "bye" });
-    await t.action(api.files.deleteObject, { key });
+    await t.mutation(api.files.deleteObject, { key });
+    expect(await t.query(api.files.getMetadata, { key })).toBeNull();
+    expect(azure.size).toBe(1);
+    await runScheduled(t);
+    expect(azure.size).toBe(0);
+    // Only deletes the version that was synced.
+    expect(deletes()[0].url.searchParams.get("sp")).toBe("d");
+  });
+
+  test("in a mutation that fails, deletes nothing", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "keep" });
+    await expect(t.mutation(api.files.deleteThenFail, { key })).rejects.toThrow(
+      "Changed my mind",
+    );
+    await runScheduled(t);
+    expect(azure.size).toBe(1);
+    expect(await t.query(api.files.getMetadata, { key })).not.toBeNull();
+    expect(deletes()).toHaveLength(0);
+  });
+
+  test("retries a queued delete when Azure has a transient failure", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "bye" });
+    await t.mutation(api.files.deleteObject, { key });
+    failNext = 500;
+    await runScheduled(t);
+    expect(azure.size).toBe(0);
+    expect(deletes()).toHaveLength(2);
+    expect(await t.query(api.files.failedDeletes, {})).toMatchObject({
+      page: [],
+    });
+  });
+
+  test("records a delete Azure refuses for good, and retries it on request", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "bye" });
+    await t.mutation(api.files.deleteObject, { key });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    failNext = 403;
+    await runScheduled(t);
+    expect(deletes()).toHaveLength(1);
+    expect(await t.query(api.files.failedDeletes, {})).toEqual({
+      page: [{ key, attempts: 1, lastError: "403 ServerBusy" }],
+      isDone: true,
+      continueCursor: key,
+    });
+
+    await t.mutation(api.files.deleteObject, { key });
+    await runScheduled(t);
+    expect(azure.size).toBe(0);
+    expect((await t.query(api.files.failedDeletes, {})).page).toEqual([]);
+  });
+
+  test("a queued delete keeps a blob written to the key since", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "old" });
+    await t.mutation(api.files.deleteObject, { key });
+    // Another tool overwrites the key before the delete runs.
+    azure.set(`/c1/${key}`, { ...azure.get(`/c1/${key}`)!, etag: '"0xnew"' });
+    await runScheduled(t);
+    expect(azure.get(`/c1/${key}`)?.etag).toBe('"0xnew"');
+  });
+
+  test("a key cannot get an upload URL while it is being deleted", async () => {
+    const t = asUser();
+    await t.action(api.files.store, { text: "bye", key: "reused" });
+    await t.mutation(api.files.deleteObject, { key: "reused" });
+    await expect(
+      t.mutation(api.files.generateUploadUrlFor, { key: "reused" }),
+    ).rejects.toThrow("Key is still being deleted: reused");
+    await runScheduled(t);
+    await t.mutation(api.files.generateUploadUrlFor, { key: "reused" });
+  });
+
+  test("store supersedes a queued delete of the same key", async () => {
+    const t = asUser();
+    await t.action(api.files.store, { text: "v1", key: "k" });
+    await t.mutation(api.files.deleteObject, { key: "k" });
+    await t.action(api.files.store, { text: "v2", key: "k" });
+    await runScheduled(t);
+    expect(azure.size).toBe(1);
+    expect(await t.query(api.files.getMetadata, { key: "k" })).not.toBeNull();
+  });
+
+  test("in an action, deletes the blob and its metadata at once", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "bye" });
+    await t.action(api.files.deleteNow, { key });
     expect(azure.size).toBe(0);
     expect(await t.query(api.files.getMetadata, { key })).toBeNull();
   });
@@ -647,15 +759,15 @@ describe("deleteObject", () => {
     const t = asUser();
     const key = await t.action(api.files.store, { text: "bye" });
     azure.clear();
-    await t.action(api.files.deleteObject, { key });
+    await t.action(api.files.deleteNow, { key });
     expect(await t.query(api.files.getMetadata, { key })).toBeNull();
   });
 
-  test("keeps the metadata if Azure fails", async () => {
+  test("in an action, keeps the metadata if Azure fails", async () => {
     const t = asUser();
     const key = await t.action(api.files.store, { text: "bye" });
     failNext = 500;
-    await expect(t.action(api.files.deleteObject, { key })).rejects.toThrow(
+    await expect(t.action(api.files.deleteNow, { key })).rejects.toThrow(
       "failed to delete",
     );
     expect(await t.query(api.files.getMetadata, { key })).not.toBeNull();

@@ -70,7 +70,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       remove: FunctionReference<
         "mutation",
         "internal",
-        { container: string; key: string; settlePendingUpload?: boolean },
+        { container: string; key: string; settle?: boolean },
         boolean,
         Name
       >;
@@ -83,10 +83,40 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           etag: string;
           key: string;
           lastModified: number;
-          settlePendingUpload?: boolean;
+          settle?: boolean;
           size: number;
         },
         null,
+        Name
+      >;
+    };
+    deletes: {
+      enqueue: FunctionReference<
+        "mutation",
+        "internal",
+        { container: string; key: string; url: string },
+        null,
+        Name
+      >;
+      listFailed: FunctionReference<
+        "query",
+        "internal",
+        {
+          container: string;
+          paginationOpts: {
+            cursor: string | null;
+            endCursor?: string | null;
+            id?: number;
+            maximumBytesRead?: number;
+            maximumRowsRead?: number;
+            numItems: number;
+          };
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<{ attempts: number; key: string; lastError?: string }>;
+        },
         Name
       >;
     };

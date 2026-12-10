@@ -1,5 +1,5 @@
 import "./App.css";
-import { useAction, useQuery } from "convex/react";
+import { useMutation, useQuery } from "convex/react";
 import { useUploadFile } from "convex-azure-blob/react";
 import { ConvexError } from "convex/values";
 import { useState } from "react";
@@ -60,7 +60,7 @@ function UploadButton({ setError }: ErrorProps) {
 
 function ImageList({ setError }: ErrorProps) {
   const images = useQuery(api.example.listImages);
-  const deleteImage = useAction(api.example.deleteImage);
+  const deleteImage = useMutation(api.example.deleteImage);
 
   function handleDelete(key: string) {
     setError(null);

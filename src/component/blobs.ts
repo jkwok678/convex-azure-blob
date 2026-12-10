@@ -3,7 +3,7 @@ import { v } from "convex/values";
 import { mutation, query } from "./_generated/server.js";
 import type { Doc } from "./_generated/dataModel.js";
 import type { MutationCtx } from "./_generated/server.js";
-import { findBlob, settlePendingUpload } from "./lib.js";
+import { findBlob, settleKey } from "./lib.js";
 import { blobFields } from "./schema.js";
 
 const blobValidator = v.object(blobFields);
@@ -15,28 +15,28 @@ function toBlob(doc: Doc<"blobs">) {
 }
 
 /**
- * Whether to also forget the key's pending upload, if any, and cancel the job
- * that would delete its blob. Set by trusted server code that syncs or deletes
- * a key directly, rather than through the upload token.
+ * Whether to also forget the key's pending upload and queued delete, if any,
+ * and cancel their jobs. Set by trusted server code that writes or deletes a
+ * key directly, which supersedes both.
  */
-const settlePendingUploadArg = v.optional(v.boolean());
+const settleArg = v.optional(v.boolean());
 
-/** Settles the key's pending upload if asked, then finds its blob row. */
+/** Settles the key if asked, then finds its blob row. */
 async function prepare(
   ctx: MutationCtx,
   { container, key }: { container: string; key: string },
   settle: boolean | undefined,
 ) {
-  if (settle) await settlePendingUpload(ctx, container, key);
+  if (settle) await settleKey(ctx, container, key);
   return await findBlob(ctx, container, key);
 }
 
 /** Records a blob's metadata, replacing any existing row for the same key. */
 export const upsert = mutation({
-  args: { ...blobFields, settlePendingUpload: settlePendingUploadArg },
+  args: { ...blobFields, settle: settleArg },
   returns: v.null(),
-  handler: async (ctx, { settlePendingUpload, ...args }) => {
-    const existing = await prepare(ctx, args, settlePendingUpload);
+  handler: async (ctx, { settle, ...args }) => {
+    const existing = await prepare(ctx, args, settle);
     if (existing) {
       await ctx.db.replace("blobs", existing._id, args);
     } else {
@@ -123,11 +123,11 @@ export const remove = mutation({
   args: {
     container: v.string(),
     key: v.string(),
-    settlePendingUpload: settlePendingUploadArg,
+    settle: settleArg,
   },
   returns: v.boolean(),
-  handler: async (ctx, { settlePendingUpload, ...args }) => {
-    const existing = await prepare(ctx, args, settlePendingUpload);
+  handler: async (ctx, { settle, ...args }) => {
+    const existing = await prepare(ctx, args, settle);
     if (!existing) return false;
     await ctx.db.delete("blobs", existing._id);
     return true;

@@ -4,9 +4,9 @@ import type { CheckCtx } from "convex-azure-blob";
 import { components, internal } from "./_generated/api.js";
 import type { DataModel } from "./_generated/dataModel.js";
 import {
-  action,
   internalMutation,
   internalQuery,
+  mutation,
   query,
 } from "./_generated/server.js";
 import type { QueryCtx } from "./_generated/server.js";
@@ -98,14 +98,21 @@ export const listImages = query({
   },
 });
 
-/** Deletes one of the current user's images from Azure and from the app. */
-export const deleteImage = action({
+/**
+ * Deletes one of the current user's images. The image row and the blob's
+ * metadata go in this transaction; the blob itself is deleted from Azure once
+ * it commits, with retries.
+ */
+export const deleteImage = mutation({
   args: { key: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await requireOwner(ctx, args.key);
+    const image = await findImage(ctx, args.key);
+    if (!image || image.owner !== (await getUserId(ctx))) {
+      throw new Error("Not your image");
+    }
     await azureBlob.deleteObject(ctx, args.key);
-    await ctx.runMutation(internal.example.removeImage, { key: args.key });
+    await ctx.db.delete("images", image._id);
     return null;
   },
 });
@@ -131,16 +138,6 @@ export const saveImage = internalMutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     await ctx.db.insert("images", args);
-    return null;
-  },
-});
-
-export const removeImage = internalMutation({
-  args: { key: v.string() },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    const image = await findImage(ctx, args.key);
-    if (image) await ctx.db.delete("images", image._id);
     return null;
   },
 });

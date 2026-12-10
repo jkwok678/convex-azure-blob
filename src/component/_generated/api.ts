@@ -9,6 +9,7 @@
  */
 
 import type * as blobs from "../blobs.js";
+import type * as deletes from "../deletes.js";
 import type * as lib from "../lib.js";
 import type * as uploads from "../uploads.js";
 
@@ -21,6 +22,7 @@ import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
   blobs: typeof blobs;
+  deletes: typeof deletes;
   lib: typeof lib;
   uploads: typeof uploads;
 }> = anyApi as any;

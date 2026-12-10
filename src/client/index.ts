@@ -139,6 +139,8 @@ const DEFAULT_UPLOAD_CLEANUP_DELAY = 5 * 60;
 const CLEANUP_URL_GRACE = 24 * 60 * 60;
 /** How far Azure's clock may run behind Convex's, in milliseconds. */
 const CLOCK_SKEW_ALLOWANCE = 60 * 1000;
+/** How long a queued delete can keep retrying, in seconds. */
+const DELETE_URL_EXPIRES_IN = 24 * 60 * 60;
 const DEFAULT_READ_URL_EXPIRES_IN = 60 * 60;
 /** Lifetime of the URLs this library signs for its own requests, in seconds. */
 const INTERNAL_URL_EXPIRES_IN = 5 * 60;
@@ -363,7 +365,7 @@ export class AzureBlob {
           await ctx.runMutation(this.component.blobs.remove, {
             container: blob.container,
             key,
-            settlePendingUpload: true,
+            settle: true,
           });
         } catch {
           // The upload stays pending, so the cleanup job deletes it later.
@@ -398,7 +400,7 @@ export class AzureBlob {
     }
     await ctx.runMutation(this.component.blobs.upsert, {
       ...blob,
-      settlePendingUpload: true,
+      settle: true,
     });
     return blob;
   }
@@ -478,15 +480,54 @@ export class AzureBlob {
   }
 
   /**
-   * Deletes a blob from Azure and removes its metadata. Must be called from
-   * an action. Succeeds if the blob is already gone.
+   * Deletes a blob and its metadata. Succeeds if the blob is already gone.
+   *
+   * - **In a mutation**, the metadata is removed in the mutation's
+   *   transaction and the delete from Azure is queued to run once it commits,
+   *   retrying with backoff if Azure is unavailable. If the mutation fails,
+   *   nothing is deleted. A blob written to the key in the meantime is kept.
+   * - **In an action**, the blob is deleted from Azure first, and the call
+   *   throws (keeping the metadata) if Azure refuses.
+   *
+   * Deletes that fail for good are listed by `listFailedDeletes`; calling
+   * `deleteObject` again retries one.
    */
-  async deleteObject(ctx: RunActionCtx, key: string): Promise<void> {
+  async deleteObject(ctx: RunMutationCtx, key: string): Promise<void> {
+    const container = this.containerName;
+    if (!("runAction" in ctx)) {
+      const url = await this.signedUrl(
+        key,
+        "d",
+        Date.now() + DELETE_URL_EXPIRES_IN * 1000,
+      );
+      await ctx.runMutation(this.component.deletes.enqueue, {
+        container,
+        key,
+        url,
+      });
+      return;
+    }
     await this.deleteFromAzure(key);
     await ctx.runMutation(this.component.blobs.remove, {
-      container: this.containerName,
+      container,
       key,
-      settlePendingUpload: true,
+      settle: true,
+    });
+  }
+
+  /**
+   * Lists queued deletes that failed for good, because retries ran out or
+   * Azure refused the request, ordered by key.
+   */
+  async listFailedDeletes(
+    ctx: RunQueryCtx,
+    paginationOpts: PaginationOptions,
+  ): Promise<
+    PaginationResult<{ key: string; attempts: number; lastError?: string }>
+  > {
+    return await ctx.runQuery(this.component.deletes.listFailed, {
+      container: this.containerName,
+      paginationOpts,
     });
   }
 
@@ -587,10 +628,10 @@ export class AzureBlob {
           return await this.getMetadata(ctx, args.key);
         },
       }),
-      deleteObject: actionGeneric({
+      deleteObject: mutationGeneric({
         args: { key: v.string() },
         returns: v.null(),
-        handler: async (ctx: GenericActionCtx<DataModel>, args) => {
+        handler: async (ctx: GenericMutationCtx<DataModel>, args) => {
           await opts.checkDelete(ctx, args.key);
           await this.deleteObject(ctx, args.key);
           return null;
@@ -680,8 +721,14 @@ export type ClientApiOptions<
     ctx: GenericQueryCtx<DataModel>,
     key: string,
   ) => void | Promise<void>;
-  /** Runs before a blob is deleted. */
-  checkDelete: (ctx: CheckCtx<DataModel>, key: string) => void | Promise<void>;
+  /**
+   * Runs before a blob is deleted, in the same mutation as the delete, so
+   * you can also update your own tables atomically.
+   */
+  checkDelete: (
+    ctx: GenericMutationCtx<DataModel>,
+    key: string,
+  ) => void | Promise<void>;
   /**
    * Runs in an action once an upload's metadata is synced, exactly once per
    * upload. Use it to link the key to your own tables, via `ctx.runMutation`.

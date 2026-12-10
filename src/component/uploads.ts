@@ -5,7 +5,15 @@ import {
   internalMutation,
   mutation,
 } from "./_generated/server.js";
-import { deletePendingUpload, findBlob, findPendingUpload } from "./lib.js";
+import {
+  azureRequest,
+  deleteWithJob,
+  findBlob,
+  findPendingDelete,
+  findPendingUpload,
+  retryDelay,
+} from "./lib.js";
+import type { AzureOutcome } from "./lib.js";
 import { uploadContextValidator, uploadLimitFields } from "./schema.js";
 
 /**
@@ -53,6 +61,10 @@ export const create = mutation({
     }
     if (await findPendingUpload(ctx, args.container, args.key)) {
       throw new ConvexError(`Key already has a pending upload: ${args.key}`);
+    }
+    const queued = await findPendingDelete(ctx, args.container, args.key);
+    if (queued?.status === "pending") {
+      throw new ConvexError(`Key is still being deleted: ${args.key}`);
     }
     const id = await ctx.db.insert("pendingUploads", {
       ...args,
@@ -152,7 +164,12 @@ export const release = mutation({
       return null;
     }
     if (args.succeeded) {
-      await deletePendingUpload(ctx, pending);
+      await deleteWithJob(
+        ctx,
+        "pendingUploads",
+        pending._id,
+        pending.cleanupJobId,
+      );
       return null;
     }
     const blob = await findBlob(ctx, pending.container, pending.key);
@@ -225,7 +242,13 @@ export const cleanup = internalAction({
         await ctx.runMutation(internal.uploads.reschedule, {
           ...args,
           attempt: args.attempt + 1,
-          runAt: Date.now() + retryDelay(args.attempt),
+          runAt:
+            Date.now() +
+            retryDelay(
+              args.attempt,
+              INITIAL_RETRY_DELAY_MS,
+              MAX_RETRY_DELAY_MS,
+            ),
         });
         return null;
       }
@@ -295,42 +318,31 @@ async function deleteUnsyncedBlob(
   url: string,
   issuedAt: number,
 ): Promise<CleanupOutcome> {
-  const head = await request(url, { method: "HEAD" });
-  if (!(head instanceof Response)) {
-    return head.kind === "gone" ? { kind: "nothing" } : head;
-  }
-  const etag = head.headers.get("etag");
-  if (!etag || !createdSince(head.headers, issuedAt))
-    return { kind: "nothing" };
-  const response = await request(url, {
+  const head = await azureRequest(url, { method: "HEAD" });
+  if (head.kind !== "ok") return settled(head);
+  const { headers } = head.response;
+  const etag = headers.get("etag");
+  if (!etag || !createdSince(headers, issuedAt)) return { kind: "nothing" };
+  const deleted = await azureRequest(url, {
     method: "DELETE",
     headers: { "If-Match": etag },
   });
-  // A 412 means the blob changed after it was inspected: not ours to delete.
-  return response instanceof Response || response.kind === "gone"
+  // "gone" includes a 412: the blob changed after it was inspected, so this
+  // upload's version no longer exists.
+  return deleted.kind === "ok" || deleted.kind === "gone"
     ? { kind: "deleted", etag }
-    : response;
+    : settled(deleted);
 }
 
-/**
- * Makes a request, returning the response if it succeeded and otherwise how
- * the cleanup should proceed.
- */
-async function request(
-  url: string,
-  init: RequestInit,
-): Promise<Response | CleanupOutcome | { kind: "gone" }> {
-  let response: Response;
-  try {
-    response = await fetch(url, init);
-  } catch (error) {
-    return { kind: "retry", reason: String(error) };
+/** Retries what may recover; gives up quietly on what will not. */
+function settled(
+  outcome: Exclude<AzureOutcome, { kind: "ok" }>,
+): CleanupOutcome {
+  if (outcome.kind === "retry") return outcome;
+  if (outcome.kind === "failed") {
+    console.warn(`Cleanup of an unsynced upload failed: ${outcome.reason}`);
   }
-  if (response.ok) return response;
-  if (response.status === 404 || response.status === 412) {
-    return { kind: "gone" };
-  }
-  return failure(response);
+  return { kind: "nothing" };
 }
 
 /** Whether Azure created the blob no earlier than `issuedAt`. */
@@ -339,24 +351,4 @@ function createdSince(headers: Headers, issuedAt: number): boolean {
     headers.get("x-ms-creation-time") ?? headers.get("last-modified") ?? "",
   );
   return created >= issuedAt - CLOCK_SKEW_MS;
-}
-
-/** Retries throttling and server errors; anything else will not improve. */
-function failure(response: Response): CleanupOutcome {
-  const reason =
-    `${response.status} ${response.headers.get("x-ms-error-code") ?? ""}`.trim();
-  if (response.status === 429 || response.status >= 500) {
-    return { kind: "retry", reason };
-  }
-  console.warn(`Cleanup of an unsynced upload failed: ${reason}`);
-  return { kind: "nothing" };
-}
-
-/** Exponential backoff with jitter. */
-function retryDelay(attempt: number): number {
-  const delay = Math.min(
-    INITIAL_RETRY_DELAY_MS * 2 ** attempt,
-    MAX_RETRY_DELAY_MS,
-  );
-  return delay / 2 + Math.random() * (delay / 2);
 }
