@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+This release settles the API ahead of Entra ID support, makes uploads
+tamper-proof and self-cleaning, and lets deletes run inside mutations. It has
+breaking changes: see **Migrating from 0.1** below.
+
+### Breaking changes
+
+- `getUrl(key, options?)` is now `getUrl(ctx, key, options?)`. The context is
+  unused today and is there so Entra ID signing can land without another break.
+- `generateUploadUrl(key?)` is now `generateUploadUrl(ctx, options?)`, must run
+  in a mutation or action, and returns `{ url, key, uploadToken }`. Options are
+  `{ key, expiresIn, maxSize, allowedContentTypes, context, owner }`.
+- `clientApi().generateUploadUrl` takes the browser's hints
+  `{ size?, contentType?, fileName? }` and returns `uploadToken` too.
+- `clientApi().syncMetadata` takes `{ key, uploadToken }`. It succeeds only for
+  the user the URL was issued to, and only once.
+- `clientApi()`'s `checkUpload` receives `(ctx, hints)` with a mutation context,
+  and no longer runs on sync. It may return
+  `{ key, maxSize, allowedContentTypes, context, expiresIn }`.
+- `clientApi()`'s `onUpload` receives `(ctx, blob, { owner, context })`.
+- `clientApi().deleteObject` is a mutation, and `checkDelete` receives the
+  mutation context.
+- `useUploadFile` / `uploadFile` expect the new `generateUploadUrl` and
+  `syncMetadata` signatures above.
+
+### Added
+
+- **Pending uploads.** Each upload URL is recorded until its upload syncs. Syncs
+  claim the upload atomically, so `onUpload` runs exactly once even when synced
+  concurrently, and another user cannot claim someone else's key.
+- **Upload limits.** `maxSize` and `allowedContentTypes` (with `image/*`
+  wildcards), checked against the browser's hints before a URL is issued and
+  against what Azure stored before `onUpload` runs. Breaking uploads are
+  deleted.
+- **Orphan cleanup.** Uploads never synced are deleted from Azure
+  `uploadCleanupDelay` (default 5 minutes) after their URL expires.
+- **Deletes from mutations.** `deleteObject(ctx, key)` in a mutation removes the
+  metadata transactionally and queues the Azure delete, retried with backoff and
+  guarded by `If-Match`. `listFailedDeletes` shows deletes that gave up. In
+  actions it still deletes synchronously.
+- `syncUpload(ctx, { key, uploadToken }, { owner, onUpload })` and
+  `uploadHintsValidator` for writing your own upload functions.
+- `getUrl` options `downloadFilename`, `contentDisposition`, `cacheControl` and
+  `contentType`, signed into the URL.
+- `publicBaseUrl` (or `AZURE_STORAGE_PUBLIC_BASE_URL`) for public or CDN-backed
+  containers: `getUrl` returns unsigned URLs.
+- `listMetadata(ctx, paginationOpts, { prefix })`.
+- `uploadFile` / `useUploadFile` options `onProgress` and `signal`.
+
+### Migrating from 0.1
+
+1. Pass `ctx` to `getUrl`: `azureBlob.getUrl(ctx, key)`.
+2. If you call `generateUploadUrl` yourself, pass `ctx` and an options object,
+   accept the hints as arguments (`args: uploadHintsValidator.fields`) so
+   `useUploadFile` can call it, and finish the upload with `syncUpload` and the
+   returned `uploadToken`. Calling `syncMetadata(ctx, key)` instead still works,
+   but skips the token, owner and limit checks.
+3. In `clientApi`, move size and type checks from `onUpload` to `maxSize` and
+   `allowedContentTypes`, and drop the `deleteObject` + `throw` pattern: a blob
+   that breaks the limits is deleted for you.
+4. If `checkUpload` relied on running during sync, move that check to
+   `onUpload`.
+5. Call `clientApi().deleteObject` with `useMutation` instead of `useAction`.
+   Consider turning your own delete actions into mutations that delete your rows
+   and call `azureBlob.deleteObject` in one transaction.
+6. Update the React package with the library, since `useUploadFile` now sends
+   hints and the upload token.
+
 ## 0.1.1
 
 - Initial release.
