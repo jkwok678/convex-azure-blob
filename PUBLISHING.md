@@ -1,8 +1,9 @@
 # Publishing
 
-Releases are published to npm by the
+Releases are staged on npm by the
 [Release workflow](./.github/workflows/release.yml) when a version tag such as
-`v0.2.0` is pushed. It uses npm
+`v0.2.0` is pushed, and go live once a maintainer approves them on npmjs.com
+with 2FA. It uses npm
 [trusted publishing](https://docs.npmjs.com/trusted-publishers), so there is no
 npm token to keep, and every release gets a
 [provenance attestation](https://docs.npmjs.com/generating-provenance-statements).
@@ -17,10 +18,13 @@ publisher:
 - Repository: `convex-azure-blob`
 - Workflow filename: `release.yml`
 - Environment name: `npm`
+- Allowed actions: leave **publish** and **manage dist-tags** unchecked. The
+  workflow only runs `npm stage publish`, which is always allowed, so a
+  compromised workflow cannot release on its own.
 
 Once a release has gone out this way, set the package's publishing access to
-"Require two-factor authentication and disallow tokens" so only the workflow can
-publish.
+"Require two-factor authentication and disallow tokens", so the only way to
+release is a staged version that a maintainer approves.
 
 The workflow runs in the `npm` GitHub environment, which GitHub creates on the
 first run. Add required reviewers to it in the repository settings if you want
@@ -74,10 +78,25 @@ under **Breaking changes** in the changelog, with migration steps.
 
 1. Checks that the tag matches the version in `package.json`.
 2. Runs `pnpm run release:check` against an anonymous local Convex deployment.
-3. Runs `pnpm publish --provenance` with the dist-tag worked out from the
-   version.
+3. Runs `npm stage publish --provenance` with the dist-tag worked out from the
+   version (npm 11.15.0 or later; pnpm cannot stage).
 
-If it fails before publishing, fix the problem, delete the tag
+## Approving a release
+
+The workflow only stages the version. To publish it, open the package on
+npmjs.com, go to **Staged Packages**, and click **Approve**, or from a terminal
+signed in to npm:
+
+```sh
+npm stage list convex-azure-blob
+npm stage approve <stage-id>   # asks for your 2FA code
+```
+
+The dist-tag (`latest`, `alpha`, ...) moves only when you approve. To discard a
+staged version instead, run `npm stage reject <stage-id>`; a version number that
+was staged cannot be reused, so bump it before tagging again.
+
+If the workflow fails before staging, fix the problem, delete the tag
 (`git push --delete origin v<version>` and `git tag -d v<version>`), and tag
 again.
 
