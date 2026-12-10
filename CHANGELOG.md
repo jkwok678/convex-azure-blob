@@ -22,7 +22,8 @@ breaking changes: see **Migrating from 0.1** below.
   `{ key, maxSize, allowedContentTypes, context, expiresIn }`.
 - `clientApi()`'s `onUpload` receives `(ctx, blob, { owner, context })`.
 - `clientApi().deleteObject` is a mutation, and `checkDelete` receives the
-  mutation context.
+  mutation context. `checkRead` receives the full query context, so both can use
+  `ctx.db` directly.
 - `useUploadFile` / `uploadFile` expect the new `generateUploadUrl` and
   `syncMetadata` signatures above.
 
@@ -63,10 +64,13 @@ breaking changes: see **Migrating from 0.1** below.
    that breaks the limits is deleted for you.
 4. If `checkUpload` relied on running during sync, move that check to
    `onUpload`.
-5. Call `clientApi().deleteObject` with `useMutation` instead of `useAction`.
+5. Checks that called `ctx.runQuery` for your own tables can read `ctx.db`
+   instead, since `checkRead` and `checkDelete` now get query and mutation
+   contexts.
+6. Call `clientApi().deleteObject` with `useMutation` instead of `useAction`.
    Consider turning your own delete actions into mutations that delete your rows
    and call `azureBlob.deleteObject` in one transaction.
-6. Update the React package with the library, since `useUploadFile` now sends
+7. Update the React package with the library, since `useUploadFile` now sends
    hints and the upload token.
 
 ## 0.1.1
