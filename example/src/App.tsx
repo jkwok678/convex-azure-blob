@@ -27,31 +27,36 @@ type ErrorProps = {
 
 function UploadButton({ setError }: ErrorProps) {
   const uploadFile = useUploadFile(api.example);
-  const [uploading, setUploading] = useState(false);
+  // Fraction uploaded, or null when idle.
+  const [progress, setProgress] = useState<number | null>(null);
 
   async function handleFile(event: ChangeEvent<HTMLInputElement>) {
     const input = event.target;
     const file = input.files?.[0];
     if (!file) return;
     setError(null);
-    setUploading(true);
+    setProgress(0);
     try {
-      await uploadFile(file);
+      await uploadFile(file, {
+        onProgress: ({ progress }) => setProgress(progress),
+      });
     } catch (error) {
       setError(error);
     } finally {
-      setUploading(false);
+      setProgress(null);
       input.value = "";
     }
   }
 
   return (
     <label className="upload">
-      {uploading ? "Uploading…" : "Upload an image"}
+      {progress === null
+        ? "Upload an image"
+        : `Uploading… ${Math.round(progress * 100)}%`}
       <input
         type="file"
         accept="image/*"
-        disabled={uploading}
+        disabled={progress !== null}
         onChange={handleFile}
       />
     </label>

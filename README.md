@@ -154,6 +154,20 @@ function Uploader() {
 `PUT`s the file to the signed URL it gets back, then calls `syncMetadata`, which
 records the blob's metadata and runs your `onUpload`.
 
+To show progress or let the user cancel, pass options:
+
+```tsx
+const controller = new AbortController();
+const key = await uploadFile(file, {
+  onProgress: ({ loaded, total, progress }) => setProgress(progress), // 0 to 1
+  signal: controller.signal, // controller.abort() rejects with an AbortError
+});
+```
+
+`onProgress` switches the upload from `fetch` to `XMLHttpRequest`, which is the
+only browser API that reports upload progress. Outside React, `uploadFile` from
+`convex-azure-blob/react` takes the same options.
+
 ### How an upload is protected
 
 - **Bound to its user.** `generateUploadUrl` returns an `uploadToken` along with
@@ -420,8 +434,8 @@ npx convex env set AZURE_STORAGE_ENDPOINT http://127.0.0.1:10000/devstoreaccount
 
 ## Limitations
 
-- **Single-request uploads.** Files are uploaded in one `PUT`, with no progress
-  reporting, retry or resume. This suits files up to a few hundred megabytes.
+- **Single-request uploads.** Files are uploaded in one `PUT`, with no retry or
+  resume. This suits files up to a few hundred megabytes.
 - **Account key only.** Microsoft Entra ID and managed identities are not
   supported yet.
 - **Syncs need an action**, because they call Azure.

@@ -34,6 +34,40 @@ export type UploadApi = {
   >;
 };
 
+/** How much of a file has been sent to Azure. */
+export type UploadProgress = {
+  /** Bytes sent so far. */
+  loaded: number;
+  /** Bytes to send in total. */
+  total: number;
+  /** `loaded / total`, from 0 to 1. */
+  progress: number;
+};
+
+/** Options for `uploadFile` and the function `useUploadFile` returns. */
+export type UploadOptions = {
+  /**
+   * Called as the file is sent. Uses `XMLHttpRequest`, since `fetch` cannot
+   * report upload progress.
+   */
+  onProgress?: (progress: UploadProgress) => void;
+  /**
+   * Cancels the upload. Rejects with the signal's reason (an `AbortError` by
+   * default). Once the file has been sent, the sync is no longer cancelled;
+   * an upload that is never synced is cleaned up by the server.
+   */
+  signal?: AbortSignal;
+};
+
+/** The functions `uploadFile` calls, e.g. from `useMutation` and `useAction`. */
+export type UploadFunctions = {
+  generateUploadUrl: (hints: UploadHints) => Promise<UploadUrl>;
+  syncMetadata: (args: {
+    key: string;
+    uploadToken: string;
+  }) => Promise<unknown>;
+};
+
 /**
  * Uploads a file straight from the browser to Azure Blob Storage: gets a
  * signed URL, `PUT`s the file to it, then syncs the blob's metadata into
@@ -46,30 +80,88 @@ export type UploadApi = {
  */
 export async function uploadFile(
   file: Blob,
-  functions: {
-    generateUploadUrl: (hints: UploadHints) => Promise<UploadUrl>;
-    syncMetadata: (args: {
-      key: string;
-      uploadToken: string;
-    }) => Promise<unknown>;
-  },
+  functions: UploadFunctions,
+  options: UploadOptions = {},
 ): Promise<string> {
+  const { onProgress, signal } = options;
+  throwIfAborted(signal);
   const { url, key, uploadToken } = await functions.generateUploadUrl(
     hintsFor(file),
   );
-  const response = await fetch(url, {
-    method: "PUT",
-    headers: {
-      "x-ms-blob-type": "BlockBlob",
-      "Content-Type": file.type || "application/octet-stream",
-    },
-    body: file,
-  });
-  if (!response.ok) {
-    throw new Error(`Upload to Azure Blob Storage failed: ${response.status}`);
+  throwIfAborted(signal);
+  const status = onProgress
+    ? await putWithProgress(url, file, onProgress, signal)
+    : await putWithFetch(url, file, signal);
+  if (status < 200 || status >= 300) {
+    throw new Error(`Upload to Azure Blob Storage failed: ${status}`);
   }
+  throwIfAborted(signal);
   await functions.syncMetadata({ key, uploadToken });
   return key;
+}
+
+const blobHeaders = (file: Blob) => ({
+  "x-ms-blob-type": "BlockBlob",
+  "Content-Type": file.type || "application/octet-stream",
+});
+
+async function putWithFetch(
+  url: string,
+  file: Blob,
+  signal: AbortSignal | undefined,
+): Promise<number> {
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: blobHeaders(file),
+    body: file,
+    ...(signal ? { signal } : {}),
+  });
+  return response.status;
+}
+
+function putWithProgress(
+  url: string,
+  file: Blob,
+  onProgress: (progress: UploadProgress) => void,
+  signal: AbortSignal | undefined,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    const settle = <T>(finish: (value: T) => void, value: T) => {
+      signal?.removeEventListener("abort", abort);
+      finish(value);
+    };
+    const report = (loaded: number, total: number) =>
+      onProgress({
+        loaded,
+        total,
+        progress: total > 0 ? Math.min(1, loaded / total) : 1,
+      });
+    xhr.open("PUT", url);
+    for (const [name, value] of Object.entries(blobHeaders(file))) {
+      xhr.setRequestHeader(name, value);
+    }
+    xhr.upload.onprogress = (event) =>
+      report(event.loaded, event.lengthComputable ? event.total : file.size);
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) report(file.size, file.size);
+      settle(resolve, xhr.status);
+    };
+    xhr.onerror = () =>
+      settle(reject, new Error("Upload to Azure Blob Storage failed"));
+    xhr.onabort = () => settle(reject, abortReason(signal));
+    signal?.addEventListener("abort", abort, { once: true });
+    xhr.send(file);
+  });
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
+function abortReason(signal: AbortSignal | undefined): unknown {
+  return signal?.reason ?? new DOMException("Upload aborted", "AbortError");
 }
 
 /** Describes a `File` or `Blob` without assuming `File` exists. */
@@ -88,14 +180,18 @@ function hintsFor(file: Blob): UploadHints {
  *
  * ```tsx
  * const uploadFile = useUploadFile(api.files);
- * const key = await uploadFile(event.target.files[0]);
+ * const key = await uploadFile(file, {
+ *   onProgress: ({ progress }) => setProgress(progress),
+ *   signal: controller.signal,
+ * });
  * ```
  */
 export function useUploadFile(api: UploadApi) {
   const generateUploadUrl = useMutation(api.generateUploadUrl);
   const syncMetadata = useAction(api.syncMetadata);
   return useCallback(
-    (file: Blob) => uploadFile(file, { generateUploadUrl, syncMetadata }),
+    (file: Blob, options?: UploadOptions) =>
+      uploadFile(file, { generateUploadUrl, syncMetadata }, options),
     [generateUploadUrl, syncMetadata],
   );
 }
