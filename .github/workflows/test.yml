@@ -32,6 +32,22 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm run build
+      # Codegen needs a deployment, so it runs against an anonymous local one
+      # that needs no login. Any diff means _generated was not regenerated.
+      - name: Check generated code is up to date
+        env:
+          CONVEX_AGENT_MODE: anonymous
+        run: |
+          pnpm exec convex init
+          pnpm exec convex codegen --component-dir ./src/component --typecheck disable
+          pnpm exec convex codegen --typecheck disable
+          generated="src/component/_generated example/convex/_generated"
+          if [ -n "$(git status --porcelain -- $generated)" ]; then
+            git status --short -- $generated
+            git diff -- $generated
+            echo "::error::Generated code is out of date. Run 'pnpm run build:codegen' and 'npx convex codegen', then commit the result."
+            exit 1
+          fi
       - name: Publish package for testing branch
         run: pnpm exec pkg-pr-new publish || echo "pkg-pr-new failed"
       - name: Test
@@ -41,3 +57,53 @@ jobs:
           pnpm run typecheck
           pnpm run lint
           pnpm run fallow
+
+  oldest-peers:
+    name: Test with oldest supported peers
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: pnpm setup
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Node setup
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          cache-dependency-path: pnpm-lock.yaml
+          node-version: "26.x"
+          cache: "pnpm"
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The lockfile follows the newest releases, so swap in the lowest
+      # versions that peerDependencies allows to make sure they still work.
+      - name: Install oldest supported convex and react
+        run: |
+          deps=$(node -e '
+            const { peerDependencies: peers } = require("./package.json");
+            const lowest = (range) =>
+              range
+                .match(/\d+\.\d+\.\d+/g)
+                .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))[0];
+            const convex = lowest(peers.convex);
+            const react = lowest(peers.react);
+            const major = react.split(".")[0];
+            console.log(
+              `convex@${convex} react@${react} react-dom@${react} @types/react@${major} @types/react-dom@${major}`,
+            );
+          ')
+          echo "Installing $deps"
+          pnpm add -D $deps
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Test
+        run: |
+          pnpm run test
+          pnpm run test:integration
+          pnpm run typecheck
