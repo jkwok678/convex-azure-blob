@@ -1,8 +1,10 @@
 name: Release
 
-# Publishes to npm when a version tag is pushed. npm trusts this workflow
-# through trusted publishing (OIDC), so no npm token is stored here, and each
-# release gets a provenance attestation. See PUBLISHING.md.
+# Stages a release on npm when a version tag is pushed. npm trusts this
+# workflow through trusted publishing (OIDC), so no npm token is stored here,
+# and each release gets a provenance attestation. The workflow can only stage:
+# a maintainer approves the staged version on npmjs.com, with 2FA, before it
+# goes live. See PUBLISHING.md.
 on:
   push:
     tags: ["v*"]
@@ -16,7 +18,7 @@ concurrency:
 
 jobs:
   publish:
-    name: Publish to npm
+    name: Stage on npm
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: npm
@@ -37,6 +39,13 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: "26.x"
+          registry-url: "https://registry.npmjs.org"
+
+      # Staged publishing needs npm 11.15.0 or later.
+      - name: npm setup
+        run: |
+          npm install --global "npm@^11.15.0"
+          npm --version
 
       - name: Work out the version and dist-tag
         id: version
@@ -66,8 +75,23 @@ jobs:
           pnpm exec convex init
           pnpm run release:check
 
-      # The checkout is a detached tag, so skip pnpm's branch checks.
-      - name: Publish
+      # pnpm cannot stage, so npm packs and uploads. The dist-tag is fixed now
+      # but only moves when the staged version is approved.
+      - name: Stage
         env:
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
-        run: pnpm publish --provenance --no-git-checks --tag "$DIST_TAG"
+        run: npm stage publish --provenance --access public --tag "$DIST_TAG"
+
+      - name: Summary
+        env:
+          VERSION: ${{ github.ref_name }}
+          DIST_TAG: ${{ steps.version.outputs.dist-tag }}
+        run: |
+          {
+            echo "### convex-azure-blob ${VERSION#v} is staged, not yet published"
+            echo
+            echo "Approve it under **Staged Packages** on"
+            echo "[npmjs.com](https://www.npmjs.com/package/convex-azure-blob),"
+            echo "or with \`npm stage list\` and \`npm stage approve <stage-id>\`."
+            echo "It will then be tagged \`$DIST_TAG\`."
+          } >> "$GITHUB_STEP_SUMMARY"
