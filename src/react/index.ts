@@ -53,8 +53,9 @@ export type UploadOptions = {
   onProgress?: (progress: UploadProgress) => void;
   /**
    * Cancels the upload. Rejects with the signal's reason (an `AbortError` by
-   * default). Once the file has been sent, the sync is no longer cancelled;
-   * an upload that is never synced is cleaned up by the server.
+   * default). It is checked before each step, so aborting after the file is
+   * sent still skips the sync, but a sync already running is not stopped. An
+   * upload that is never synced is cleaned up by the server.
    */
   signal?: AbortSignal;
 };
@@ -132,12 +133,21 @@ function putWithProgress(
       signal?.removeEventListener("abort", abort);
       finish(value);
     };
-    const report = (loaded: number, total: number) =>
-      onProgress({
-        loaded,
-        total,
-        progress: total > 0 ? Math.min(1, loaded / total) : 1,
-      });
+    // If onProgress throws, stop the upload and reject with its error,
+    // rather than leave the promise hanging.
+    let callbackError: { error: unknown } | undefined;
+    const report = (loaded: number, total: number) => {
+      try {
+        onProgress({
+          loaded,
+          total,
+          progress: total > 0 ? Math.min(1, loaded / total) : 1,
+        });
+      } catch (error) {
+        callbackError ??= { error };
+        xhr.abort();
+      }
+    };
     xhr.open("PUT", url);
     for (const [name, value] of Object.entries(blobHeaders(file))) {
       xhr.setRequestHeader(name, value);
@@ -146,11 +156,13 @@ function putWithProgress(
       report(event.loaded, event.lengthComputable ? event.total : file.size);
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) report(file.size, file.size);
-      settle(resolve, xhr.status);
+      if (callbackError) settle(reject, callbackError.error);
+      else settle(resolve, xhr.status);
     };
     xhr.onerror = () =>
       settle(reject, new Error("Upload to Azure Blob Storage failed"));
-    xhr.onabort = () => settle(reject, abortReason(signal));
+    xhr.onabort = () =>
+      settle(reject, callbackError ? callbackError.error : abortReason(signal));
     signal?.addEventListener("abort", abort, { once: true });
     xhr.send(file);
   });

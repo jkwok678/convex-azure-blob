@@ -176,6 +176,28 @@ describe("uploadFile with onProgress", () => {
     expect(functions.syncMetadata).not.toHaveBeenCalled();
   });
 
+  test("rejects if onProgress throws, mid-upload or at the end", async () => {
+    vi.stubGlobal("XMLHttpRequest", FakeXhr);
+    const { functions } = setup();
+    const failing = (at: number) => ({
+      onProgress: ({ progress }: { progress: number }) => {
+        if (progress >= at) throw new Error(`Bad callback at ${at}`);
+      },
+    });
+
+    const mid = uploadFile(new Blob(["0123456789"]), functions, failing(0.5));
+    await flush();
+    FakeXhr.last.progress(5, 10);
+    await expect(mid).rejects.toThrow("Bad callback at 0.5");
+    expect(FakeXhr.last.aborted).toBe(true);
+
+    const end = uploadFile(new Blob(["x"]), functions, failing(1));
+    await flush();
+    FakeXhr.last.finish(201);
+    await expect(end).rejects.toThrow("Bad callback at 1");
+    expect(functions.syncMetadata).not.toHaveBeenCalled();
+  });
+
   test("rejects on a network error", async () => {
     vi.stubGlobal("XMLHttpRequest", FakeXhr);
     const { functions } = setup();
