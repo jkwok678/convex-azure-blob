@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0
 
 This release settles the API ahead of Entra ID support, makes uploads
 tamper-proof and self-cleaning, and lets deletes run inside mutations. It has
