@@ -1,14 +1,8 @@
-import { ConvexError, v } from "convex/values";
+import { v } from "convex/values";
 import { AzureBlob } from "convex-azure-blob";
-import type { CheckCtx } from "convex-azure-blob";
 import { components, internal } from "./_generated/api.js";
 import type { DataModel } from "./_generated/dataModel.js";
-import {
-  action,
-  internalMutation,
-  internalQuery,
-  query,
-} from "./_generated/server.js";
+import { internalMutation, mutation, query } from "./_generated/server.js";
 import type { QueryCtx } from "./_generated/server.js";
 import type { Auth } from "convex/server";
 
@@ -27,35 +21,35 @@ async function getUserId(ctx: { auth: Auth }): Promise<string> {
   return identity?.tokenIdentifier ?? "anonymous";
 }
 
-async function requireOwner(
-  ctx: CheckCtx<DataModel>,
-  key: string,
-): Promise<void> {
-  const owner: string | null = await ctx.runQuery(internal.example.ownerOf, {
-    key,
-  });
-  if (owner === null || owner !== (await getUserId(ctx))) {
+/** Returns the current user's image with this key, or throws. */
+async function requireOwner(ctx: QueryCtx, key: string) {
+  const image = await findImage(ctx, key);
+  if (!image || image.owner !== (await getUserId(ctx))) {
     throw new Error("Not your image");
   }
+  return image;
 }
 
 // The functions the `useUploadFile` hook calls from the browser.
 export const { generateUploadUrl, syncMetadata, getMetadata } =
   azureBlob.clientApi<DataModel>({
+    // Checked against the browser's description of the file before upload,
+    // and against what Azure actually stored before `onUpload` runs. A file
+    // that breaks them is deleted.
+    maxSize: MAX_IMAGE_BYTES,
+    allowedContentTypes: ["image/*"],
     checkUpload: async (ctx) => {
       // Anyone may upload in this demo. A real app would require sign-in.
-      await getUserId(ctx);
+      const userId = await getUserId(ctx);
+      // Keep each user's images under their own prefix.
+      return {
+        key: `users/${encodeURIComponent(userId)}/${crypto.randomUUID()}`,
+      };
     },
     checkRead: requireOwner,
     checkDelete: requireOwner,
     onUpload: async (ctx, blob) => {
-      // An upload URL cannot limit what is uploaded, so validate here.
-      const isImage = blob.contentType?.startsWith("image/") ?? false;
-      if (!isImage || blob.size > MAX_IMAGE_BYTES) {
-        await azureBlob.deleteObject(ctx, blob.key);
-        // A ConvexError's message reaches the browser in production.
-        throw new ConvexError("Only images up to 5 MB are allowed");
-      }
+      // Only the user who was issued the upload URL can get here.
       await ctx.runMutation(internal.example.saveImage, {
         key: blob.key,
         owner: await getUserId(ctx),
@@ -95,14 +89,18 @@ export const listImages = query({
   },
 });
 
-/** Deletes one of the current user's images from Azure and from the app. */
-export const deleteImage = action({
+/**
+ * Deletes one of the current user's images. The image row and the blob's
+ * metadata go in this transaction; the blob itself is deleted from Azure once
+ * it commits, with retries.
+ */
+export const deleteImage = mutation({
   args: { key: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await requireOwner(ctx, args.key);
+    const image = await requireOwner(ctx, args.key);
     await azureBlob.deleteObject(ctx, args.key);
-    await ctx.runMutation(internal.example.removeImage, { key: args.key });
+    await ctx.db.delete("images", image._id);
     return null;
   },
 });
@@ -114,30 +112,11 @@ async function findImage(ctx: QueryCtx, key: string) {
     .unique();
 }
 
-export const ownerOf = internalQuery({
-  args: { key: v.string() },
-  returns: v.union(v.string(), v.null()),
-  handler: async (ctx, args) => {
-    const image = await findImage(ctx, args.key);
-    return image?.owner ?? null;
-  },
-});
-
 export const saveImage = internalMutation({
   args: { key: v.string(), owner: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
     await ctx.db.insert("images", args);
-    return null;
-  },
-});
-
-export const removeImage = internalMutation({
-  args: { key: v.string() },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    const image = await findImage(ctx, args.key);
-    if (image) await ctx.db.delete("images", image._id);
     return null;
   },
 });

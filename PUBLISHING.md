@@ -55,19 +55,20 @@ under `beta`.
 
 ## Release
 
-```sh
-pnpm run release
-```
-
-This runs every check, bumps the patch version, commits and tags it, and pushes
-the commit and tag. The Release workflow then publishes it under `latest`. For a
-minor or major release:
+Pick the bump explicitly:
 
 ```sh
-pnpm run release:check
-pnpm version minor # or major
-git push --follow-tags
+pnpm run release:patch # 0.2.0 -> 0.2.1: fixes only
+pnpm run release:minor # 0.2.1 -> 0.3.0: new features, or breaking changes before 1.0
+pnpm run release:major # 0.3.0 -> 1.0.0
 ```
+
+Each runs every check, bumps the version, commits and tags it, and pushes the
+commit and tag. The Release workflow then publishes it under `latest`. Plain
+`pnpm run release` refuses to guess the bump.
+
+While the version is below 1.0, a breaking change is a minor release. Note it
+under **Breaking changes** in the changelog, with migration steps.
 
 ## What the Release workflow does
 

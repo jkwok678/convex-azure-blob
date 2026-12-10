@@ -35,19 +35,31 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit) {
 
 type TestUser = ReturnType<ReturnType<typeof initConvexTest>["withIdentity"]>;
 
-/** What the `useUploadFile` hook does in the browser. */
-async function upload(t: TestUser, body: string, type: string) {
-  const { url, key } = await t.mutation(api.example.generateUploadUrl, {});
+/**
+ * What the `useUploadFile` hook does in the browser. `claimedType` is what
+ * the browser says it will upload, which a malicious client can lie about.
+ */
+async function upload(
+  t: TestUser,
+  body: string,
+  type: string,
+  claimedType = type,
+) {
+  const { url, key, uploadToken } = await t.mutation(
+    api.example.generateUploadUrl,
+    { size: body.length, contentType: claimedType },
+  );
   await fetch(url, {
     method: "PUT",
     headers: { "x-ms-blob-type": "BlockBlob", "Content-Type": type },
     body,
   });
-  await t.action(api.example.syncMetadata, { key });
+  await t.action(api.example.syncMetadata, { key, uploadToken });
   return key;
 }
 
 beforeEach(() => {
+  vi.useFakeTimers();
   azure.clear();
   vi.stubGlobal("fetch", fakeFetch);
   vi.stubEnv("AZURE_STORAGE_ACCOUNT", "devstoreaccount1");
@@ -60,6 +72,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -96,34 +109,59 @@ describe("example", () => {
     });
   });
 
-  test("another user cannot claim an uploaded key by re-syncing it", async () => {
+  test("another user cannot claim someone else's upload", async () => {
     const t = initConvexTest();
     const alice = t.withIdentity({ tokenIdentifier: "alice" });
     const bob = t.withIdentity({ tokenIdentifier: "bob" });
-    const key = await upload(alice, "fake png bytes", "image/png");
-
-    await expect(bob.action(api.example.syncMetadata, { key })).rejects.toThrow(
-      "Blob already synced",
+    const { url, key, uploadToken } = await alice.mutation(
+      api.example.generateUploadUrl,
+      {},
     );
+    expect(key).toMatch(/^users\/alice\//);
+    await fetch(url, {
+      method: "PUT",
+      body: "fake png",
+      headers: { "Content-Type": "image/png" },
+    });
+
+    // Even with the upload token, Bob is not the user it was issued to.
+    await expect(
+      bob.action(api.example.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow("This upload belongs to another user");
     expect(await bob.query(api.example.listImages, {})).toEqual([]);
+
+    await alice.action(api.example.syncMetadata, { key, uploadToken });
+    // And once synced, nobody can sync it again.
+    await expect(
+      alice.action(api.example.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow("No pending upload");
   });
 
-  test("uploads that are not images are rejected and deleted", async () => {
+  test("files that are not images are refused before upload", async () => {
     const t = initConvexTest();
     const alice = t.withIdentity({ tokenIdentifier: "alice" });
     await expect(upload(alice, "#!/bin/sh", "text/x-sh")).rejects.toThrow(
-      "Only images up to 5 MB are allowed",
+      "File type is not allowed: text/x-sh",
     );
+    expect(azure.size).toBe(0);
+  });
+
+  test("files that lied about being images are deleted after upload", async () => {
+    const t = initConvexTest();
+    const alice = t.withIdentity({ tokenIdentifier: "alice" });
+    await expect(
+      upload(alice, "#!/bin/sh", "text/x-sh", "image/png"),
+    ).rejects.toThrow("File type is not allowed: text/x-sh");
     expect(azure.size).toBe(0);
     expect(await alice.query(api.example.listImages, {})).toEqual([]);
   });
 
-  test("oversized images are rejected and deleted", async () => {
+  test("oversized images are refused before upload", async () => {
     const t = initConvexTest();
     const alice = t.withIdentity({ tokenIdentifier: "alice" });
     const tooBig = "x".repeat(5 * 1024 * 1024 + 1);
     await expect(upload(alice, tooBig, "image/png")).rejects.toThrow(
-      "Only images up to 5 MB are allowed",
+      "File is too large",
     );
     expect(azure.size).toBe(0);
   });
@@ -134,13 +172,15 @@ describe("example", () => {
     const bob = t.withIdentity({ tokenIdentifier: "bob" });
     const key = await upload(alice, "fake png bytes", "image/png");
 
-    await expect(bob.action(api.example.deleteImage, { key })).rejects.toThrow(
-      "Not your image",
-    );
+    await expect(
+      bob.mutation(api.example.deleteImage, { key }),
+    ).rejects.toThrow("Not your image");
     expect(azure.size).toBe(1);
 
-    await alice.action(api.example.deleteImage, { key });
-    expect(azure.size).toBe(0);
+    await alice.mutation(api.example.deleteImage, { key });
+    // Gone from the app at once, and from Azure once the queued delete runs.
     expect(await alice.query(api.example.listImages, {})).toEqual([]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(azure.size).toBe(0);
   });
 });

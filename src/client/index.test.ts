@@ -3,7 +3,7 @@ import { defineTestApp } from "convex-test";
 import { defineSchema, paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import { AzureBlob } from "./index.js";
-import type { BlobMetadata } from "./index.js";
+import type { BlobMetadata, PendingUpload } from "./index.js";
 import componentTest from "../test.js";
 
 // The well-known Azurite development account. Not a secret.
@@ -13,9 +13,11 @@ const accountKey =
 const origin = `https://${accountName}.blob.core.windows.net`;
 
 /** An in-memory stand-in for Azure, keyed by URL path. */
-const azure = new Map<string, { size: number; type: string }>();
+type FakeBlob = { size: number; type: string; etag: string; created: number };
+const azure = new Map<string, FakeBlob>();
 const requests: { method: string; url: URL }[] = [];
 let failNext: number | null = null;
+let etagCounter = 0;
 
 async function fakeFetch(input: string | URL | Request, init?: RequestInit) {
   const url = new URL(input instanceof Request ? input.url : input);
@@ -48,6 +50,8 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit) {
     azure.set(url.pathname, {
       size: body.byteLength,
       type: headers.get("content-type") ?? "",
+      etag: `"0x${++etagCounter}"`,
+      created: existing?.created ?? Date.now(),
     });
     return new Response(null, { status: 201 });
   }
@@ -59,14 +63,19 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit) {
       headers: {
         "content-length": String(existing.size),
         "content-type": existing.type,
-        etag: '"0x1"',
+        etag: existing.etag,
         "last-modified": "Thu, 12 Nov 2026 22:57:52 GMT",
+        "x-ms-creation-time": new Date(existing.created).toUTCString(),
       },
     });
   }
   if (method === "DELETE") {
     if (!permissions.includes("d")) return new Response(null, { status: 403 });
     if (!existing) return notFound;
+    const ifMatch = new Headers(init?.headers).get("if-match");
+    if (ifMatch && ifMatch !== existing.etag) {
+      return new Response(null, { status: 412 });
+    }
     azure.delete(url.pathname);
     return new Response(null, { status: 202 });
   }
@@ -97,7 +106,7 @@ const azureBlob = new AzureBlob(app.components.azureBlob, {
 const publicBlob = new AzureBlob(app.components.azureBlob, {
   publicBaseUrl: "https://cdn.example.com/images/",
 });
-const uploads: BlobMetadata[] = [];
+const uploads: { blob: BlobMetadata; upload: PendingUpload }[] = [];
 let onUpload: (blob: BlobMetadata) => void | Promise<void> = () => {};
 
 async function requireUser(ctx: {
@@ -109,14 +118,28 @@ async function requireUser(ctx: {
 const { api, createTest } = app.defineModules({
   files: {
     ...azureBlob.clientApi({
-      checkUpload: requireUser,
+      maxSize: 100,
+      checkUpload: async (ctx, hints) => {
+        await requireUser(ctx);
+        if (hints.fileName === "virus.exe") throw new Error("No executables");
+        if (hints.fileName === "avatar-undefined.png") {
+          return { maxSize: undefined };
+        }
+        if (hints.fileName?.startsWith("avatar")) {
+          return {
+            key: `avatars/${hints.fileName}`,
+            allowedContentTypes: ["image/*"],
+            context: { purpose: "avatar" },
+          };
+        }
+      },
       checkRead: requireUser,
       checkDelete: async (ctx, key) => {
         await requireUser(ctx);
         if (key.startsWith("locked/")) throw new Error("Locked");
       },
-      onUpload: async (_ctx, blob) => {
-        uploads.push(blob);
+      onUpload: async (_ctx, blob, upload) => {
+        uploads.push({ blob, upload });
         await onUpload(blob);
       },
     }),
@@ -178,6 +201,33 @@ const { api, createTest } = app.defineModules({
         return await azureBlob.syncMetadata(ctx, args.key);
       },
     }),
+    deleteNow: app.action({
+      args: { key: v.string() },
+      handler: async (ctx, args) => {
+        await azureBlob.deleteObject(ctx, args.key);
+      },
+    }),
+    deleteThenFail: app.mutation({
+      args: { key: v.string() },
+      handler: async (ctx, args) => {
+        await azureBlob.deleteObject(ctx, args.key);
+        throw new Error("Changed my mind");
+      },
+    }),
+    failedDeletes: app.query({
+      args: {},
+      handler: async (ctx) =>
+        await azureBlob.listFailedDeletes(ctx, {
+          numItems: 10,
+          cursor: null,
+        }),
+    }),
+    generateUploadUrlFor: app.mutation({
+      args: { key: v.string() },
+      handler: async (ctx, args) => {
+        return await azureBlob.generateUploadUrl(ctx, { key: args.key });
+      },
+    }),
     unconfigured: app.query({
       args: {},
       handler: async (ctx) => {
@@ -192,6 +242,7 @@ beforeEach(() => {
   requests.length = 0;
   uploads.length = 0;
   failNext = null;
+  etagCounter = 0;
   onUpload = () => {};
   vi.stubGlobal("fetch", fakeFetch);
   vi.useFakeTimers();
@@ -205,11 +256,34 @@ afterEach(() => {
 
 const asUser = () => createTest().withIdentity({ subject: "user1" });
 
+type TestUser = ReturnType<typeof asUser>;
+
+/** Gets an upload URL and uploads to it, as `useUploadFile` does. */
+async function upload(
+  t: TestUser,
+  body = "hello",
+  type = "text/plain",
+  hints: { fileName?: string; size?: number; contentType?: string } = {},
+) {
+  const issued = await t.mutation(api.files.generateUploadUrl, hints);
+  await browserUpload(issued.url, body, type);
+  return issued;
+}
+
+/** Runs every scheduled job, such as cleanups, as far into the future as needed. */
+async function runScheduled(t: TestUser) {
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+}
+
 describe("upload flow", () => {
   test("uploads through a signed URL, then syncs metadata", async () => {
     const t = asUser();
-    const { url, key } = await t.mutation(api.files.generateUploadUrl, {});
+    const { url, key, uploadToken } = await t.mutation(
+      api.files.generateUploadUrl,
+      {},
+    );
     expect(key).toMatch(/^[0-9a-f-]{36}$/);
+    expect(uploadToken).toMatch(/^[\w-]{32}$/);
     const parsed = new URL(url);
     expect(parsed.origin + parsed.pathname).toBe(`${origin}/c1/${key}`);
     // Create-only, expiring in 15 minutes.
@@ -219,7 +293,7 @@ describe("upload flow", () => {
     await browserUpload(url, "hello", "text/plain");
     expect(await t.query(api.files.getMetadata, { key })).toBeNull();
 
-    await t.action(api.files.syncMetadata, { key });
+    await t.action(api.files.syncMetadata, { key, uploadToken });
     const expected = {
       key,
       container: "c1",
@@ -229,12 +303,13 @@ describe("upload flow", () => {
       lastModified: Date.parse("2026-11-12T22:57:52Z"),
     };
     expect(await t.query(api.files.getMetadata, { key })).toEqual(expected);
-    expect(uploads).toEqual([expected]);
+    expect(uploads).toEqual([
+      { blob: expected, upload: { owner: expect.any(String) } },
+    ]);
   });
 
   test("an upload URL cannot overwrite an existing blob", async () => {
-    const { url } = await asUser().mutation(api.files.generateUploadUrl, {});
-    await browserUpload(url, "one", "text/plain");
+    const { url } = await upload(asUser(), "one");
     const again = await fetch(url, {
       method: "PUT",
       headers: { "x-ms-blob-type": "BlockBlob" },
@@ -243,42 +318,275 @@ describe("upload flow", () => {
     expect(again.status).toBe(403);
   });
 
-  test("a key can only be synced once through the client API", async () => {
+  test("an upload syncs once, even when synced concurrently", async () => {
+    const t = asUser();
+    const { key, uploadToken } = await upload(t);
+    const results = await Promise.allSettled([
+      t.action(api.files.syncMetadata, { key, uploadToken }),
+      t.action(api.files.syncMetadata, { key, uploadToken }),
+      t.action(api.files.syncMetadata, { key, uploadToken }),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(uploads).toHaveLength(1);
+    await expect(
+      t.action(api.files.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow(`No pending upload for key "${key}"`);
+    expect(uploads).toHaveLength(1);
+  });
+
+  test("only the user the URL was issued to can sync it", async () => {
     const base = createTest();
-    const t = base.withIdentity({ subject: "user1" });
-    const { url, key } = await t.mutation(api.files.generateUploadUrl, {});
-    await browserUpload(url, "hello", "text/plain");
-    await t.action(api.files.syncMetadata, { key });
+    const { key, uploadToken } = await upload(
+      base.withIdentity({ subject: "user1" }),
+    );
     await expect(
       base
         .withIdentity({ subject: "user2" })
-        .action(api.files.syncMetadata, { key }),
-    ).rejects.toThrow("Blob already synced");
+        .action(api.files.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow("This upload belongs to another user");
+    await expect(
+      base.action(api.files.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow("This upload belongs to another user");
+    expect(uploads).toHaveLength(0);
+    // The rightful owner still can.
+    await base
+      .withIdentity({ subject: "user1" })
+      .action(api.files.syncMetadata, { key, uploadToken });
     expect(uploads).toHaveLength(1);
+  });
+
+  test("a wrong upload token is refused", async () => {
+    const t = asUser();
+    const { key } = await upload(t);
+    await expect(
+      t.action(api.files.syncMetadata, { key, uploadToken: "guess" }),
+    ).rejects.toThrow("No pending upload");
+    expect(uploads).toHaveLength(0);
   });
 
   test("a failing onUpload undoes the sync so it can be retried", async () => {
     const t = asUser();
-    const { url, key } = await t.mutation(api.files.generateUploadUrl, {});
-    await browserUpload(url, "hello", "text/plain");
+    const { key, uploadToken } = await upload(t);
     onUpload = () => {
-      throw new Error("Too big");
+      throw new Error("Not today");
     };
-    await expect(t.action(api.files.syncMetadata, { key })).rejects.toThrow(
-      "Too big",
-    );
+    await expect(
+      t.action(api.files.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow("Not today");
     expect(await t.query(api.files.getMetadata, { key })).toBeNull();
 
     onUpload = () => {};
-    await t.action(api.files.syncMetadata, { key });
+    await t.action(api.files.syncMetadata, { key, uploadToken });
     expect(await t.query(api.files.getMetadata, { key })).not.toBeNull();
   });
 
-  test("syncing a key that was never uploaded fails", async () => {
+  test("syncing before the file is uploaded fails and can be retried", async () => {
+    const t = asUser();
+    const { url, key, uploadToken } = await t.mutation(
+      api.files.generateUploadUrl,
+      {},
+    );
     await expect(
-      asUser().action(api.files.syncMetadata, { key: "nope" }),
-    ).rejects.toThrow("Blob not found in Azure: nope");
+      t.action(api.files.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow(`Blob not found in Azure: ${key}`);
+    await browserUpload(url, "late", "text/plain");
+    await t.action(api.files.syncMetadata, { key, uploadToken });
+    expect(uploads).toHaveLength(1);
+  });
+
+  test("checkUpload can choose the key, tighten limits and add context", async () => {
+    const t = asUser();
+    const { key, uploadToken } = await upload(t, "png", "image/png", {
+      fileName: "avatar.png",
+    });
+    expect(key).toBe("avatars/avatar.png");
+    await t.action(api.files.syncMetadata, { key, uploadToken });
+    expect(uploads[0].upload.context).toEqual({ purpose: "avatar" });
+
+    // The same key cannot be issued twice.
+    await expect(
+      t.mutation(api.files.generateUploadUrl, { fileName: "avatar.png" }),
+    ).rejects.toThrow("Key already in use: avatars/avatar.png");
+  });
+});
+
+describe("upload limits", () => {
+  test("refuses before uploading when the browser's hints break them", async () => {
+    const t = asUser();
+    await expect(
+      t.mutation(api.files.generateUploadUrl, { size: 101 }),
+    ).rejects.toThrow("File is too large: 101 bytes, the limit is 100");
+    await expect(
+      t.mutation(api.files.generateUploadUrl, {
+        fileName: "avatar.txt",
+        contentType: "text/plain",
+      }),
+    ).rejects.toThrow("File type is not allowed: text/plain");
+    await expect(
+      t.mutation(api.files.generateUploadUrl, { fileName: "virus.exe" }),
+    ).rejects.toThrow("No executables");
+    expect(requests).toHaveLength(0);
+  });
+
+  test("deletes an upload that breaks them despite its hints", async () => {
+    const t = asUser();
+    // The browser claimed a small image, then sent something else.
+    const big = await upload(t, "x".repeat(101), "text/plain", { size: 1 });
+    await expect(
+      t.action(api.files.syncMetadata, {
+        key: big.key,
+        uploadToken: big.uploadToken,
+      }),
+    ).rejects.toThrow("File is too large: 101 bytes, the limit is 100");
+
+    const wrongType = await upload(t, "text", "Text/Plain; charset=utf-8", {
+      fileName: "avatar.png",
+      contentType: "image/png",
+    });
+    await expect(
+      t.action(api.files.syncMetadata, {
+        key: wrongType.key,
+        uploadToken: wrongType.uploadToken,
+      }),
+    ).rejects.toThrow("File type is not allowed: text/plain");
+
+    expect(azure.size).toBe(0);
     expect(uploads).toHaveLength(0);
+    // Rejected uploads are finished with: they cannot be synced again.
+    await expect(
+      t.action(api.files.syncMetadata, {
+        key: big.key,
+        uploadToken: big.uploadToken,
+      }),
+    ).rejects.toThrow("No pending upload");
+  });
+
+  test("matches content types by wildcard, ignoring case and parameters", async () => {
+    const t = asUser();
+    const { key, uploadToken } = await upload(t, "png", "IMAGE/PNG; x=1", {
+      fileName: "avatar2.png",
+    });
+    await t.action(api.files.syncMetadata, { key, uploadToken });
+    expect(uploads).toHaveLength(1);
+  });
+
+  test("rejects nonsense sizes before checkUpload sees them", async () => {
+    const t = asUser();
+    for (const size of [-1, 1.5, Number.MAX_VALUE]) {
+      await expect(
+        t.mutation(api.files.generateUploadUrl, { size }),
+      ).rejects.toThrow("Invalid file size");
+    }
+  });
+
+  test("a limit checkUpload leaves undefined falls back to clientApi's", async () => {
+    const t = asUser();
+    await expect(
+      t.mutation(api.files.generateUploadUrl, {
+        fileName: "avatar-undefined.png",
+        size: 101,
+      }),
+    ).rejects.toThrow("File is too large");
+  });
+
+  test("validates limits when they are given", async () => {
+    expect(() =>
+      azureBlob.clientApi({
+        allowedContentTypes: ["image"],
+        checkUpload: () => {},
+        checkRead: () => {},
+        checkDelete: () => {},
+      }),
+    ).toThrow("Invalid content type pattern: image");
+  });
+});
+
+describe("orphaned uploads", () => {
+  test("are deleted once the upload URL has expired", async () => {
+    const t = asUser();
+    const { key } = await upload(t);
+    expect(azure.size).toBe(1);
+    await runScheduled(t);
+    expect(azure.size).toBe(0);
+    const deletes = requests.filter((r) => r.method === "DELETE");
+    expect(deletes).toHaveLength(1);
+    // Signed for reading and deleting only this blob.
+    expect(deletes[0].url.pathname).toBe(`/c1/${key}`);
+    expect(deletes[0].url.searchParams.get("sp")).toBe("rd");
+  });
+
+  test("hand the cleanup a URL that is not valid while the upload is", async () => {
+    const t = asUser();
+    await upload(t);
+    await runScheduled(t);
+    const head = requests.find((r) => r.method === "HEAD")!;
+    // The upload URL expires at 10:35:30 and the cleanup is due 5 minutes later.
+    expect(head.url.searchParams.get("st")).toBe("2026-11-12T10:39:30Z");
+  });
+
+  test("are not deleted once synced", async () => {
+    const t = asUser();
+    const { key, uploadToken } = await upload(t);
+    await t.action(api.files.syncMetadata, { key, uploadToken });
+    await runScheduled(t);
+    expect(azure.size).toBe(1);
+    expect(await t.query(api.files.getMetadata, { key })).not.toBeNull();
+  });
+
+  test("whose onUpload failed are deleted along with nothing else", async () => {
+    const t = asUser();
+    const kept = await t.action(api.files.store, { text: "keep" });
+    const { key, uploadToken } = await upload(t);
+    onUpload = () => {
+      throw new Error("Rejected");
+    };
+    await expect(
+      t.action(api.files.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow("Rejected");
+    await runScheduled(t);
+    expect([...azure.keys()]).toEqual([`/c1/${kept}`]);
+  });
+
+  test("are retried when Azure is unavailable", async () => {
+    const t = asUser();
+    await upload(t);
+    failNext = 503;
+    await runScheduled(t);
+    expect(azure.size).toBe(0);
+    expect(requests.filter((r) => r.method === "HEAD")).toHaveLength(2);
+  });
+
+  test("never touch a blob that existed before the URL was issued", async () => {
+    const t = asUser();
+    // Written by another tool, so the component does not know about it.
+    azure.set("/c1/external.txt", {
+      size: 1,
+      type: "text/plain",
+      etag: '"0xold"',
+      created: Date.now() - 60 * 60 * 1000,
+    });
+    const { url } = await t.mutation(api.files.generateUploadUrlFor, {
+      key: "external.txt",
+    });
+    const put = await fetch(url, {
+      method: "PUT",
+      headers: { "x-ms-blob-type": "BlockBlob" },
+      body: "mine",
+    });
+    expect(put.status).toBe(403);
+    await runScheduled(t);
+    expect(azure.get("/c1/external.txt")?.etag).toBe('"0xold"');
+  });
+
+  test("are settled when server code syncs or deletes the key", async () => {
+    const t = asUser();
+    const synced = await upload(t);
+    await t.action(api.files.sync, { key: synced.key });
+    const deleted = await upload(t);
+    await t.mutation(api.files.deleteObject, { key: deleted.key });
+    await runScheduled(t);
+    expect([...azure.keys()]).toEqual([`/c1/${synced.key}`]);
+    expect(requests.filter((r) => r.method === "DELETE")).toHaveLength(1);
   });
 });
 
@@ -288,14 +596,11 @@ describe("auth checks", () => {
     await expect(t.mutation(api.files.generateUploadUrl, {})).rejects.toThrow(
       "Unauthorized",
     );
-    await expect(
-      t.action(api.files.syncMetadata, { key: "k" }),
-    ).rejects.toThrow("Unauthorized");
     await expect(t.query(api.files.getMetadata, { key: "k" })).rejects.toThrow(
       "Unauthorized",
     );
     await expect(
-      t.action(api.files.deleteObject, { key: "k" }),
+      t.mutation(api.files.deleteObject, { key: "k" }),
     ).rejects.toThrow("Unauthorized");
     expect(requests).toHaveLength(0);
   });
@@ -304,8 +609,9 @@ describe("auth checks", () => {
     const t = asUser();
     await t.action(api.files.store, { text: "keep", key: "locked/a.txt" });
     await expect(
-      t.action(api.files.deleteObject, { key: "locked/a.txt" }),
+      t.mutation(api.files.deleteObject, { key: "locked/a.txt" }),
     ).rejects.toThrow("Locked");
+    await runScheduled(t);
     expect(azure.has("/c1/locked/a.txt")).toBe(true);
   });
 });
@@ -314,7 +620,10 @@ describe("store", () => {
   test("uploads from an action and records metadata", async () => {
     const t = asUser();
     const key = await t.action(api.files.store, { text: "hello world" });
-    expect(azure.get(`/c1/${key}`)).toEqual({ size: 11, type: "text/plain" });
+    expect(azure.get(`/c1/${key}`)).toMatchObject({
+      size: 11,
+      type: "text/plain",
+    });
     expect(await t.query(api.files.getMetadata, { key })).toMatchObject({
       key,
       size: 11,
@@ -348,10 +657,100 @@ describe("store", () => {
 });
 
 describe("deleteObject", () => {
-  test("deletes the blob and its metadata", async () => {
+  const deletes = () => requests.filter((r) => r.method === "DELETE");
+
+  test("in a mutation, removes the metadata at once and the blob after", async () => {
     const t = asUser();
     const key = await t.action(api.files.store, { text: "bye" });
-    await t.action(api.files.deleteObject, { key });
+    await t.mutation(api.files.deleteObject, { key });
+    expect(await t.query(api.files.getMetadata, { key })).toBeNull();
+    expect(azure.size).toBe(1);
+    await runScheduled(t);
+    expect(azure.size).toBe(0);
+    // Only deletes the version that was synced.
+    expect(deletes()[0].url.searchParams.get("sp")).toBe("d");
+  });
+
+  test("in a mutation that fails, deletes nothing", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "keep" });
+    await expect(t.mutation(api.files.deleteThenFail, { key })).rejects.toThrow(
+      "Changed my mind",
+    );
+    await runScheduled(t);
+    expect(azure.size).toBe(1);
+    expect(await t.query(api.files.getMetadata, { key })).not.toBeNull();
+    expect(deletes()).toHaveLength(0);
+  });
+
+  test("retries a queued delete when Azure has a transient failure", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "bye" });
+    await t.mutation(api.files.deleteObject, { key });
+    failNext = 500;
+    await runScheduled(t);
+    expect(azure.size).toBe(0);
+    expect(deletes()).toHaveLength(2);
+    expect(await t.query(api.files.failedDeletes, {})).toMatchObject({
+      page: [],
+    });
+  });
+
+  test("records a delete Azure refuses for good, and retries it on request", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "bye" });
+    await t.mutation(api.files.deleteObject, { key });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    failNext = 403;
+    await runScheduled(t);
+    expect(deletes()).toHaveLength(1);
+    expect(await t.query(api.files.failedDeletes, {})).toEqual({
+      page: [{ key, attempts: 1, lastError: "403 ServerBusy" }],
+      isDone: true,
+      continueCursor: key,
+    });
+
+    await t.mutation(api.files.deleteObject, { key });
+    await runScheduled(t);
+    expect(azure.size).toBe(0);
+    expect((await t.query(api.files.failedDeletes, {})).page).toEqual([]);
+  });
+
+  test("a queued delete keeps a blob written to the key since", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "old" });
+    await t.mutation(api.files.deleteObject, { key });
+    // Another tool overwrites the key before the delete runs.
+    azure.set(`/c1/${key}`, { ...azure.get(`/c1/${key}`)!, etag: '"0xnew"' });
+    await runScheduled(t);
+    expect(azure.get(`/c1/${key}`)?.etag).toBe('"0xnew"');
+  });
+
+  test("a key cannot get an upload URL while it is being deleted", async () => {
+    const t = asUser();
+    await t.action(api.files.store, { text: "bye", key: "reused" });
+    await t.mutation(api.files.deleteObject, { key: "reused" });
+    await expect(
+      t.mutation(api.files.generateUploadUrlFor, { key: "reused" }),
+    ).rejects.toThrow("Key is still being deleted: reused");
+    await runScheduled(t);
+    await t.mutation(api.files.generateUploadUrlFor, { key: "reused" });
+  });
+
+  test("store supersedes a queued delete of the same key", async () => {
+    const t = asUser();
+    await t.action(api.files.store, { text: "v1", key: "k" });
+    await t.mutation(api.files.deleteObject, { key: "k" });
+    await t.action(api.files.store, { text: "v2", key: "k" });
+    await runScheduled(t);
+    expect(azure.size).toBe(1);
+    expect(await t.query(api.files.getMetadata, { key: "k" })).not.toBeNull();
+  });
+
+  test("in an action, deletes the blob and its metadata at once", async () => {
+    const t = asUser();
+    const key = await t.action(api.files.store, { text: "bye" });
+    await t.action(api.files.deleteNow, { key });
     expect(azure.size).toBe(0);
     expect(await t.query(api.files.getMetadata, { key })).toBeNull();
   });
@@ -360,15 +759,15 @@ describe("deleteObject", () => {
     const t = asUser();
     const key = await t.action(api.files.store, { text: "bye" });
     azure.clear();
-    await t.action(api.files.deleteObject, { key });
+    await t.action(api.files.deleteNow, { key });
     expect(await t.query(api.files.getMetadata, { key })).toBeNull();
   });
 
-  test("keeps the metadata if Azure fails", async () => {
+  test("in an action, keeps the metadata if Azure fails", async () => {
     const t = asUser();
     const key = await t.action(api.files.store, { text: "bye" });
     failNext = 500;
-    await expect(t.action(api.files.deleteObject, { key })).rejects.toThrow(
+    await expect(t.action(api.files.deleteNow, { key })).rejects.toThrow(
       "failed to delete",
     );
     expect(await t.query(api.files.getMetadata, { key })).not.toBeNull();

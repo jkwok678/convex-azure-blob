@@ -35,7 +35,10 @@
     "prepare": "pnpm run build",
     "release:check": "pnpm install --frozen-lockfile && pnpm run build:clean && pnpm run test && pnpm run test:integration && pnpm run lint && pnpm run fallow && pnpm run typecheck",
     "alpha": "pnpm run release:check && pnpm version prerelease --preid alpha && git push --follow-tags",
-    "release": "pnpm run release:check && pnpm version patch && git push --follow-tags"
+    "release": "echo 'Choose the bump: pnpm run release:patch, release:minor or release:major' && exit 1",
+    "release:patch": "pnpm run release:check && pnpm version patch && git push --follow-tags",
+    "release:minor": "pnpm run release:check && pnpm version minor && git push --follow-tags",
+    "release:major": "pnpm run release:check && pnpm version major && git push --follow-tags"
   },
   "files": [
     "dist",
