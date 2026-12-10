@@ -25,7 +25,7 @@ const key = await uploadFile(file);
 
 ```ts
 // Convex
-const url = await azureBlob.getUrl(key);
+const url = await azureBlob.getUrl(ctx, key);
 ```
 
 Found a bug? Feature request?
@@ -191,7 +191,7 @@ export const listFiles = query({
     return await Promise.all(
       files.map(async (file) => ({
         ...file,
-        url: await azureBlob.getUrl(file.key),
+        url: await azureBlob.getUrl(ctx, file.key),
       })),
     );
   },
@@ -199,6 +199,40 @@ export const listFiles = query({
 ```
 
 URLs last one hour by default; pass `{ expiresIn: seconds }` to change that.
+
+A read URL can also tell Azure which headers to send with the file:
+
+```ts
+// Download as "Q3 report.pdf" instead of opening in the browser.
+await azureBlob.getUrl(ctx, key, { downloadFilename: "Q3 report.pdf" });
+
+// Or set the headers yourself.
+await azureBlob.getUrl(ctx, key, {
+  contentDisposition: "inline",
+  contentType: "text/plain; charset=utf-8",
+  cacheControl: "private, max-age=3600",
+});
+```
+
+These are signed into the URL, so they cannot be changed by whoever holds it.
+`downloadFilename` handles quotes and non-ASCII names for you.
+
+### Public containers and CDNs
+
+If the container allows anonymous reads, or sits behind a CDN that does, set
+`publicBaseUrl` to the container's public URL and `getUrl` returns unsigned URLs
+that never expire:
+
+```ts
+const azureBlob = new AzureBlob(components.azureBlob, {
+  publicBaseUrl: "https://cdn.example.com/images", // AZURE_STORAGE_PUBLIC_BASE_URL
+});
+await azureBlob.getUrl(ctx, "a/b.png"); // https://cdn.example.com/images/a/b.png
+```
+
+The other `getUrl` options need a signature, so they throw when `publicBaseUrl`
+is set. For a private container behind a custom domain, set `endpoint` instead:
+URLs are still signed but point at your domain.
 
 The expiry is rounded up to a multiple of `expiresIn`, so the same URL is
 returned until the window rolls over. That keeps URLs stable when a query
@@ -243,11 +277,13 @@ const blob = await azureBlob.getMetadata(ctx, key);
 const { page, isDone, continueCursor } = await azureBlob.listMetadata(
   ctx,
   paginationOpts,
+  { prefix: "avatars/" }, // optional
 );
 ```
 
 Metadata lives in a Convex table, so these are ordinary reactive reads that
-never call Azure. `listMetadata` returns blobs in key order.
+never call Azure. `listMetadata` returns blobs in key order, optionally only
+those whose key starts with `prefix`.
 
 Metadata is recorded when `syncMetadata` runs. Blobs written to the container by
 other tools are not tracked until you call `azureBlob.syncMetadata(ctx, key)`
@@ -264,6 +300,7 @@ const azureBlob = new AzureBlob(components.azureBlob, {
   endpoint: "...", // AZURE_STORAGE_ENDPOINT
   uploadUrlExpiresIn: 15 * 60, // seconds
   readUrlExpiresIn: 60 * 60, // seconds
+  publicBaseUrl: "...", // AZURE_STORAGE_PUBLIC_BASE_URL, see "Public containers"
 });
 ```
 

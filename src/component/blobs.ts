@@ -49,13 +49,18 @@ export const get = query({
 });
 
 /**
- * Lists the synced blobs in a container, ordered by key.
+ * Lists the synced blobs in a container, ordered by key, optionally only those
+ * whose key starts with `prefix`.
  *
  * `ctx.db.paginate()` is not available inside components, so this pages
  * manually: the cursor is the last key of the previous page.
  */
 export const list = query({
-  args: { container: v.string(), paginationOpts: paginationOptsValidator },
+  args: {
+    container: v.string(),
+    paginationOpts: paginationOptsValidator,
+    prefix: v.optional(v.string()),
+  },
   returns: v.object({
     page: v.array(blobValidator),
     isDone: v.boolean(),
@@ -63,18 +68,28 @@ export const list = query({
   }),
   handler: async (ctx, args) => {
     const { numItems, cursor } = args.paginationOpts;
+    const prefix = args.prefix ?? "";
     const limit = Math.max(1, Math.floor(numItems));
+    // Keys sharing a prefix sort together, starting at the prefix itself. A
+    // cursor from before the prefix (or from another listing) must not widen
+    // the range, so start at whichever is later.
     const docs = await ctx.db
       .query("blobs")
       .withIndex("by_container_and_key", (q) => {
         const inContainer = q.eq("container", args.container);
-        return cursor === null ? inContainer : inContainer.gt("key", cursor);
+        return cursor !== null && cursor >= prefix
+          ? inContainer.gt("key", cursor)
+          : inContainer.gte("key", prefix);
       })
       .take(limit + 1);
-    const page = docs.slice(0, limit).map(toBlob);
+    // The first key without the prefix marks the end of the range, so this
+    // reads at most one row more than it returns.
+    const end = docs.findIndex((doc) => !doc.key.startsWith(prefix));
+    const matching = end === -1 ? docs : docs.slice(0, end);
+    const page = matching.slice(0, limit).map(toBlob);
     return {
       page,
-      isDone: docs.length <= limit,
+      isDone: matching.length <= limit,
       continueCursor: page.at(-1)?.key ?? cursor ?? "",
     };
   },

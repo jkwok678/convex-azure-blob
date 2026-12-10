@@ -77,6 +77,39 @@ describe("blobs", () => {
     expect(second.isDone).toBe(true);
   });
 
+  test("list with a prefix pages through only the matching keys", async () => {
+    const t = initConvexTest();
+    for (const key of ["a/1", "a/2", "a/3", "a0", "b/1", "a"]) {
+      await t.mutation(api.blobs.upsert, { ...photo, key });
+    }
+    const list = (cursor: string | null, numItems = 2) =>
+      t.query(api.blobs.list, {
+        container: "c1",
+        prefix: "a/",
+        paginationOpts: { numItems, cursor },
+      });
+
+    const first = await list(null);
+    expect(first.page.map((b) => b.key)).toEqual(["a/1", "a/2"]);
+    expect(first.isDone).toBe(false);
+    const second = await list(first.continueCursor);
+    expect(second.page.map((b) => b.key)).toEqual(["a/3"]);
+    expect(second.isDone).toBe(true);
+
+    // An exact fit is done without another round trip.
+    expect(await list(null, 3)).toMatchObject({ isDone: true });
+    // A cursor from outside the prefix cannot widen the range.
+    expect((await list("0")).page.map((b) => b.key)).toEqual(["a/1", "a/2"]);
+    expect(await list("b")).toMatchObject({ page: [], isDone: true });
+    expect(
+      await t.query(api.blobs.list, {
+        container: "c1",
+        prefix: "nothing/",
+        paginationOpts: { numItems: 5, cursor: null },
+      }),
+    ).toMatchObject({ page: [], isDone: true });
+  });
+
   test("remove deletes the row and reports whether it existed", async () => {
     const t = initConvexTest();
     await t.mutation(api.blobs.upsert, photo);

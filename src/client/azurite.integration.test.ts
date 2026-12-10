@@ -43,9 +43,20 @@ const { api, createTest } = app.defineModules({
       },
     }),
     getUrl: app.query({
-      args: { key: v.string() },
+      args: {
+        key: v.string(),
+        downloadFilename: v.optional(v.string()),
+        cacheControl: v.optional(v.string()),
+        contentType: v.optional(v.string()),
+      },
       returns: v.string(),
-      handler: async (_ctx, args) => await azureBlob.getUrl(args.key),
+      handler: async (ctx, { key, ...options }) =>
+        await azureBlob.getUrl(ctx, key, options),
+    }),
+    list: app.query({
+      args: { prefix: v.string(), cursor: v.union(v.string(), v.null()) },
+      handler: async (ctx, { prefix, cursor }) =>
+        await azureBlob.listMetadata(ctx, { numItems: 2, cursor }, { prefix }),
     }),
     store: app.action({
       args: { text: v.string(), key: v.optional(v.string()) },
@@ -152,6 +163,45 @@ describe("against Azurite", () => {
     await expect(
       createTest().action(api.files.syncMetadata, { key: "never-uploaded" }),
     ).rejects.toThrow("Blob not found in Azure");
+  });
+
+  test("Azure honours the response headers signed into a read URL", async () => {
+    const t = createTest();
+    const key = await t.action(api.files.store, { text: "report" });
+    const url = await t.query(api.files.getUrl, {
+      key,
+      downloadFilename: "Q3 résumé.txt",
+      cacheControl: "private, max-age=60",
+      contentType: "text/csv",
+    });
+    const response = await fetch(url);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-disposition")).toBe(
+      `attachment; filename="Q3 r_sum_.txt"; filename*=UTF-8''Q3%20r%C3%A9sum%C3%A9.txt`,
+    );
+    expect(response.headers.get("cache-control")).toBe("private, max-age=60");
+    expect(response.headers.get("content-type")).toBe("text/csv");
+    expect(await response.text()).toBe("report");
+  });
+
+  test("lists metadata by prefix, page by page", async () => {
+    const t = createTest();
+    const prefix = `prefix-${crypto.randomUUID()}/`;
+    for (const name of ["a", "b", "c"]) {
+      await t.action(api.files.store, { text: name, key: prefix + name });
+    }
+    await t.action(api.files.store, {
+      text: "x",
+      key: `${prefix.slice(0, -1)}x`,
+    });
+    const first = await t.query(api.files.list, { prefix, cursor: null });
+    expect(first.page.map((b) => b.key)).toEqual([prefix + "a", prefix + "b"]);
+    const rest = await t.query(api.files.list, {
+      prefix,
+      cursor: first.continueCursor,
+    });
+    expect(rest.page.map((b) => b.key)).toEqual([prefix + "c"]);
+    expect(rest.isDone).toBe(true);
   });
 
   test("expired and tampered URLs are rejected", async () => {

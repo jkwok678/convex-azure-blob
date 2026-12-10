@@ -49,17 +49,46 @@ export type BlobSasOptions = BlobLocation & {
   expiresOn: Date | number;
   /** When the SAS becomes valid. Omit for "immediately". */
   startsOn?: Date | number;
+} & SasResponseHeaders;
+
+/**
+ * Response headers that Azure returns in place of the blob's own when the URL
+ * is used to read it. Only honoured on reads.
+ */
+export type SasResponseHeaders = {
+  /** Overrides `Cache-Control` (`rscc`). */
+  cacheControl?: string;
+  /** Overrides `Content-Disposition` (`rscd`). */
+  contentDisposition?: string;
+  /** Overrides `Content-Encoding` (`rsce`). */
+  contentEncoding?: string;
+  /** Overrides `Content-Language` (`rscl`). */
+  contentLanguage?: string;
+  /** Overrides `Content-Type` (`rsct`). */
+  contentType?: string;
 };
+
+/** The query parameter for each response header, in string-to-sign order. */
+const RESPONSE_HEADER_PARAMS = [
+  ["cacheControl", "rscc"],
+  ["contentDisposition", "rscd"],
+  ["contentEncoding", "rsce"],
+  ["contentLanguage", "rscl"],
+  ["contentType", "rsct"],
+] as const;
+
+/** Encodes a blob name for a URL path, keeping its `/` separators. */
+export function blobPath(blobName: string): string {
+  return blobName.split("/").map(encodeURIComponent).join("/");
+}
 
 /** The unsigned URL of a blob. */
 export function blobUrl(location: BlobLocation): string {
   const endpoint = (
     location.endpoint ?? `https://${location.accountName}.blob.core.windows.net`
   ).replace(/\/+$/, "");
-  const path = [location.containerName, ...location.blobName.split("/")]
-    .map(encodeURIComponent)
-    .join("/");
-  return `${endpoint}/${path}`;
+  const container = encodeURIComponent(location.containerName);
+  return `${endpoint}/${container}/${blobPath(location.blobName)}`;
 }
 
 /** Generates the SAS query string (without a leading `?`) for one blob. */
@@ -82,6 +111,14 @@ export async function generateBlobSasToken(
     ? "https,http"
     : "https";
   const resource = "b";
+  const responseHeaders = RESPONSE_HEADER_PARAMS.map(([option, param]) => {
+    const value = options[option] ?? "";
+    // A line break would shift the fields of the string-to-sign.
+    if (/[\r\n]/.test(value)) {
+      throw new Error(`${option} must not contain line breaks`);
+    }
+    return { param, value };
+  });
 
   const stringToSign = [
     permissions,
@@ -96,11 +133,7 @@ export async function generateBlobSasToken(
     resource,
     "", // signedSnapshotTime
     "", // signedEncryptionScope
-    "", // rscc
-    "", // rscd
-    "", // rsce
-    "", // rscl
-    "", // rsct
+    ...responseHeaders.map(({ value }) => value),
   ].join("\n");
 
   const params = new URLSearchParams();
@@ -110,6 +143,9 @@ export async function generateBlobSasToken(
   if (start) params.set("st", start);
   params.set("se", expiry);
   params.set("spr", protocol);
+  for (const { param, value } of responseHeaders) {
+    if (value) params.set(param, value);
+  }
   params.set("sig", await hmacSha256Base64(accountKey, stringToSign));
   return params.toString();
 }
