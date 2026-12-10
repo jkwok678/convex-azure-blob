@@ -51,6 +51,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             maximumRowsRead?: number;
             numItems: number;
           };
+          prefix?: string;
         },
         {
           continueCursor: string;

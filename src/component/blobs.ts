@@ -49,13 +49,18 @@ export const get = query({
 });
 
 /**
- * Lists the synced blobs in a container, ordered by key.
+ * Lists the synced blobs in a container, ordered by key, optionally only those
+ * whose key starts with `prefix`.
  *
  * `ctx.db.paginate()` is not available inside components, so this pages
  * manually: the cursor is the last key of the previous page.
  */
 export const list = query({
-  args: { container: v.string(), paginationOpts: paginationOptsValidator },
+  args: {
+    container: v.string(),
+    paginationOpts: paginationOptsValidator,
+    prefix: v.optional(v.string()),
+  },
   returns: v.object({
     page: v.array(blobValidator),
     isDone: v.boolean(),
@@ -63,22 +68,47 @@ export const list = query({
   }),
   handler: async (ctx, args) => {
     const { numItems, cursor } = args.paginationOpts;
+    const prefix = args.prefix ?? "";
     const limit = Math.max(1, Math.floor(numItems));
+    // Keys sharing a prefix sort together, from the prefix itself up to (but
+    // not including) its successor. A cursor from before the prefix, or from
+    // another listing, must not widen the range, so start at the later one.
+    const upper = prefix ? prefixEnd(prefix) : null;
     const docs = await ctx.db
       .query("blobs")
       .withIndex("by_container_and_key", (q) => {
         const inContainer = q.eq("container", args.container);
-        return cursor === null ? inContainer : inContainer.gt("key", cursor);
+        const from =
+          cursor !== null && cursor >= prefix
+            ? inContainer.gt("key", cursor)
+            : inContainer.gte("key", prefix);
+        return upper === null ? from : from.lt("key", upper);
       })
       .take(limit + 1);
-    const page = docs.slice(0, limit).map(toBlob);
+    // Only needed when the prefix has no simple successor (see prefixEnd).
+    const end = docs.findIndex((doc) => !doc.key.startsWith(prefix));
+    const matching = end === -1 ? docs : docs.slice(0, end);
+    const page = matching.slice(0, limit).map(toBlob);
     return {
       page,
-      isDone: docs.length <= limit,
+      isDone: matching.length <= limit,
       continueCursor: page.at(-1)?.key ?? cursor ?? "",
     };
   },
 });
+
+/**
+ * The smallest string greater than every string starting with `prefix`: the
+ * prefix with its last character incremented. Returns null in the rare cases
+ * where that is not a plain character (a surrogate, or the end of a range),
+ * and the caller then stops at the first key without the prefix instead.
+ */
+function prefixEnd(prefix: string): string | null {
+  const last = prefix.charCodeAt(prefix.length - 1);
+  const next = last + 1;
+  if ((last >= 0xd7ff && last <= 0xdfff) || next > 0xffff) return null;
+  return prefix.slice(0, -1) + String.fromCharCode(next);
+}
 
 /** Removes a blob's metadata. Returns whether a row existed. */
 export const remove = mutation({

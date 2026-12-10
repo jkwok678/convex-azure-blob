@@ -11,8 +11,8 @@ import { v } from "convex/values";
 import type { Infer } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
 import { blobFields } from "../component/schema.js";
-import { generateBlobSasUrl } from "../shared/sas.js";
-import type { BlobSasPermission } from "../shared/sas.js";
+import { blobPath, generateBlobSasUrl } from "../shared/sas.js";
+import type { BlobSasPermission, SasResponseHeaders } from "../shared/sas.js";
 
 export type { ComponentApi };
 
@@ -38,6 +38,37 @@ export type AzureBlobOptions = {
   uploadUrlExpiresIn?: number;
   /** How long read URLs stay valid, in seconds. Defaults to 1 hour. */
   readUrlExpiresIn?: number;
+  /**
+   * The public URL of the container, for containers that allow anonymous
+   * reads or sit behind a CDN, e.g. `https://cdn.example.com/images`. When
+   * set, `getUrl` returns `<publicBaseUrl>/<key>` without signing it.
+   * Defaults to `AZURE_STORAGE_PUBLIC_BASE_URL`.
+   */
+  publicBaseUrl?: string;
+};
+
+/** Options for `getUrl`. */
+export type GetUrlOptions = {
+  /**
+   * How long the URL stays valid, in seconds. Defaults to the client's
+   * `readUrlExpiresIn`, or 1 hour.
+   */
+  expiresIn?: number;
+  /**
+   * Makes the browser download the file under this name instead of showing
+   * it. Sets `Content-Disposition: attachment` with a filename that is safe
+   * for any characters. Cannot be combined with `contentDisposition`.
+   */
+  downloadFilename?: string;
+} & Pick<
+  SasResponseHeaders,
+  "cacheControl" | "contentDisposition" | "contentType"
+>;
+
+/** Options for `listMetadata`. */
+export type ListMetadataOptions = {
+  /** Only list blobs whose key starts with this, e.g. `avatars/`. */
+  prefix?: string;
 };
 
 const DEFAULT_UPLOAD_URL_EXPIRES_IN = 15 * 60;
@@ -96,9 +127,11 @@ export class AzureBlob {
     key: string,
     permissions: BlobSasPermission,
     expiresOn: number,
+    responseHeaders?: SasResponseHeaders,
   ): Promise<string> {
     return await generateBlobSasUrl({
       ...this.config(),
+      ...responseHeaders,
       blobName: key,
       permissions,
       expiresOn,
@@ -135,16 +168,44 @@ export class AzureBlob {
    * return the same URL until the window rolls over. That keeps URLs stable
    * across query re-runs so browsers can cache the file. A URL is therefore
    * valid for between `expiresIn` and twice `expiresIn`.
+   *
+   * With `publicBaseUrl` set, returns an unsigned URL that never expires, and
+   * the other options are rejected because only a signed URL can carry them.
+   *
+   * @param ctx Any Convex function context. Unused today; reserved so that
+   * signing with Entra ID can read cached credentials without another
+   * breaking change.
    */
-  async getUrl(key: string, options?: { expiresIn?: number }): Promise<string> {
+  async getUrl(
+    _ctx: RunQueryCtx,
+    key: string,
+    options: GetUrlOptions = {},
+  ): Promise<string> {
+    if (!key) throw new Error("key must not be empty");
+    const publicBaseUrl =
+      this.options.publicBaseUrl ?? process.env.AZURE_STORAGE_PUBLIC_BASE_URL;
+    if (publicBaseUrl) return publicUrl(publicBaseUrl, key, options);
+    const {
+      downloadFilename,
+      expiresIn: expiresInOption,
+      ...headers
+    } = options;
+    if (downloadFilename !== undefined) {
+      if (headers.contentDisposition !== undefined) {
+        throw new Error(
+          "Pass either downloadFilename or contentDisposition, not both",
+        );
+      }
+      headers.contentDisposition = attachmentDisposition(downloadFilename);
+    }
     const expiresIn =
-      options?.expiresIn ??
+      expiresInOption ??
       this.options.readUrlExpiresIn ??
       DEFAULT_READ_URL_EXPIRES_IN;
     if (!(expiresIn > 0)) throw new Error("expiresIn must be positive");
     const windowMs = expiresIn * 1000;
     const expiresOn = (Math.floor(Date.now() / windowMs) + 2) * windowMs;
-    return await this.signedUrl(key, "r", expiresOn);
+    return await this.signedUrl(key, "r", expiresOn, headers);
   }
 
   /**
@@ -187,14 +248,19 @@ export class AzureBlob {
     });
   }
 
-  /** Lists the synced blobs in the container, ordered by key. */
+  /**
+   * Lists the synced blobs in the container, ordered by key, optionally only
+   * those whose key starts with `prefix`.
+   */
   async listMetadata(
     ctx: RunQueryCtx,
     paginationOpts: PaginationOptions,
+    options?: ListMetadataOptions,
   ): Promise<PaginationResult<BlobMetadata>> {
     return await ctx.runQuery(this.component.blobs.list, {
       container: this.containerName,
       paginationOpts,
+      ...(options?.prefix ? { prefix: options.prefix } : {}),
     });
   }
 
@@ -317,6 +383,38 @@ export class AzureBlob {
 
 function internalExpiry(): number {
   return Date.now() + INTERNAL_URL_EXPIRES_IN * 1000;
+}
+
+/** An unsigned URL under `publicBaseUrl`, which cannot carry any options. */
+function publicUrl(
+  publicBaseUrl: string,
+  key: string,
+  options: GetUrlOptions,
+): string {
+  const ignored = Object.keys(options).filter(
+    (name) => options[name as keyof GetUrlOptions] !== undefined,
+  );
+  if (ignored.length > 0) {
+    throw new Error(
+      `${ignored.join(", ")} cannot be used with publicBaseUrl, ` +
+        "because public URLs are not signed",
+    );
+  }
+  return `${publicBaseUrl.replace(/\/+$/, "")}/${blobPath(key)}`;
+}
+
+/**
+ * A `Content-Disposition` that downloads the file under `filename`: a plain
+ * ASCII fallback for old clients, plus the exact name encoded per RFC 5987.
+ */
+function attachmentDisposition(filename: string): string {
+  if (!filename) throw new Error("downloadFilename must not be empty");
+  const fallback = filename.replace(/[^\x20-\x7e]|["\\]/g, "_");
+  const encoded = encodeURIComponent(filename).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
 /** Builds an error that never includes the signed URL. */

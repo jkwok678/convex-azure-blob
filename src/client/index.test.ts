@@ -93,6 +93,10 @@ const azureBlob = new AzureBlob(app.components.azureBlob, {
   accountKey,
   containerName: "c1",
 });
+// A container that allows anonymous reads, behind a CDN.
+const publicBlob = new AzureBlob(app.components.azureBlob, {
+  publicBaseUrl: "https://cdn.example.com/images/",
+});
 const uploads: BlobMetadata[] = [];
 let onUpload: (blob: BlobMetadata) => void | Promise<void> = () => {};
 
@@ -117,16 +121,35 @@ const { api, createTest } = app.defineModules({
       },
     }),
     getUrl: app.query({
+      args: {
+        key: v.string(),
+        expiresIn: v.optional(v.number()),
+        downloadFilename: v.optional(v.string()),
+        contentDisposition: v.optional(v.string()),
+        cacheControl: v.optional(v.string()),
+        contentType: v.optional(v.string()),
+      },
+      returns: v.string(),
+      handler: async (ctx, { key, ...options }) => {
+        return await azureBlob.getUrl(ctx, key, options);
+      },
+    }),
+    getPublicUrl: app.query({
       args: { key: v.string(), expiresIn: v.optional(v.number()) },
       returns: v.string(),
-      handler: async (_ctx, args) => {
-        return await azureBlob.getUrl(args.key, { expiresIn: args.expiresIn });
+      handler: async (ctx, { key, ...options }) => {
+        return await publicBlob.getUrl(ctx, key, options);
       },
     }),
     list: app.query({
-      args: { paginationOpts: paginationOptsValidator },
+      args: {
+        paginationOpts: paginationOptsValidator,
+        prefix: v.optional(v.string()),
+      },
       handler: async (ctx, args) => {
-        return await azureBlob.listMetadata(ctx, args.paginationOpts);
+        return await azureBlob.listMetadata(ctx, args.paginationOpts, {
+          prefix: args.prefix,
+        });
       },
     }),
     store: app.action({
@@ -157,8 +180,8 @@ const { api, createTest } = app.defineModules({
     }),
     unconfigured: app.query({
       args: {},
-      handler: async () => {
-        return await new AzureBlob(app.components.azureBlob).getUrl("x");
+      handler: async (ctx) => {
+        return await new AzureBlob(app.components.azureBlob).getUrl(ctx, "x");
       },
     }),
   },
@@ -381,6 +404,22 @@ describe("listMetadata", () => {
     expect(rest.page.map((blob) => blob.key)).toEqual(["c"]);
     expect(rest.isDone).toBe(true);
   });
+
+  test("filters by key prefix", async () => {
+    const t = asUser();
+    for (const key of ["avatars/1", "avatars/2", "docs/1"]) {
+      await t.action(api.files.store, { text: key, key });
+    }
+    const result = await t.query(api.files.list, {
+      paginationOpts: { numItems: 10, cursor: null },
+      prefix: "avatars/",
+    });
+    expect(result.page.map((blob) => blob.key)).toEqual([
+      "avatars/1",
+      "avatars/2",
+    ]);
+    expect(result.isDone).toBe(true);
+  });
 });
 
 describe("getUrl", () => {
@@ -408,6 +447,66 @@ describe("getUrl", () => {
   test("defaults to one hour", async () => {
     const url = await asUser().query(api.files.getUrl, { key: "k" });
     expect(new URL(url).searchParams.get("se")).toBe("2026-11-12T12:00:00Z");
+  });
+
+  test("signs response header overrides into the URL", async () => {
+    const url = new URL(
+      await asUser().query(api.files.getUrl, {
+        key: "k",
+        cacheControl: "public, max-age=31536000, immutable",
+        contentType: "text/plain; charset=utf-8",
+        contentDisposition: "inline",
+      }),
+    );
+    expect(url.searchParams.get("rscc")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    expect(url.searchParams.get("rsct")).toBe("text/plain; charset=utf-8");
+    expect(url.searchParams.get("rscd")).toBe("inline");
+    expect(url.searchParams.has("rsce")).toBe(false);
+  });
+
+  test("downloadFilename encodes any name safely", async () => {
+    const url = new URL(
+      await asUser().query(api.files.getUrl, {
+        key: "k",
+        downloadFilename: 'Résumé "final" (1).pdf',
+      }),
+    );
+    expect(url.searchParams.get("rscd")).toBe(
+      'attachment; filename="R_sum_ _final_ (1).pdf"; ' +
+        "filename*=UTF-8''R%C3%A9sum%C3%A9%20%22final%22%20%281%29.pdf",
+    );
+  });
+
+  test("rejects conflicting or unsafe header options", async () => {
+    const t = asUser();
+    await expect(
+      t.query(api.files.getUrl, {
+        key: "k",
+        downloadFilename: "a.txt",
+        contentDisposition: "inline",
+      }),
+    ).rejects.toThrow("either downloadFilename or contentDisposition");
+    await expect(
+      t.query(api.files.getUrl, {
+        key: "k",
+        cacheControl: "no-cache\r\nx-evil: 1",
+      }),
+    ).rejects.toThrow("cacheControl must not contain line breaks");
+  });
+
+  test("returns an unsigned URL when publicBaseUrl is set", async () => {
+    const t = asUser();
+    expect(await t.query(api.files.getPublicUrl, { key: "a b/c#1.png" })).toBe(
+      "https://cdn.example.com/images/a%20b/c%231.png",
+    );
+    await expect(
+      t.query(api.files.getPublicUrl, { key: "k", expiresIn: 60 }),
+    ).rejects.toThrow("expiresIn cannot be used with publicBaseUrl");
+    await expect(t.query(api.files.getPublicUrl, { key: "" })).rejects.toThrow(
+      "key must not be empty",
+    );
   });
 });
 

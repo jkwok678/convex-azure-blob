@@ -86,7 +86,7 @@ export const listImages = query({
         const metadata = await azureBlob.getMetadata(ctx, key);
         return {
           key,
-          url: await azureBlob.getUrl(key),
+          url: await azureBlob.getUrl(ctx, key),
           size: metadata?.size ?? null,
           contentType: metadata?.contentType ?? null,
         };
