@@ -96,6 +96,8 @@ describe("blobs", () => {
     expect(second.page.map((b) => b.key)).toEqual(["a/3"]);
     expect(second.isDone).toBe(true);
 
+    // A key just past the prefix range is never returned.
+    await t.mutation(api.blobs.upsert, { ...photo, key: "a0/x" });
     // An exact fit is done without another round trip.
     expect(await list(null, 3)).toMatchObject({ isDone: true });
     // A cursor from outside the prefix cannot widen the range.
@@ -108,6 +110,20 @@ describe("blobs", () => {
         paginationOpts: { numItems: 5, cursor: null },
       }),
     ).toMatchObject({ page: [], isDone: true });
+  });
+
+  test("list with a prefix whose last character has no simple successor", async () => {
+    const t = initConvexTest();
+    for (const key of ["x\uffff1", "x\uffff2", "y"]) {
+      await t.mutation(api.blobs.upsert, { ...photo, key });
+    }
+    const result = await t.query(api.blobs.list, {
+      container: "c1",
+      prefix: "x\uffff",
+      paginationOpts: { numItems: 5, cursor: null },
+    });
+    expect(result.page.map((b) => b.key)).toEqual(["x\uffff1", "x\uffff2"]);
+    expect(result.isDone).toBe(true);
   });
 
   test("remove deletes the row and reports whether it existed", async () => {

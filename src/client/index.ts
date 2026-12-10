@@ -181,20 +181,10 @@ export class AzureBlob {
     key: string,
     options: GetUrlOptions = {},
   ): Promise<string> {
+    if (!key) throw new Error("key must not be empty");
     const publicBaseUrl =
       this.options.publicBaseUrl ?? process.env.AZURE_STORAGE_PUBLIC_BASE_URL;
-    if (publicBaseUrl) {
-      const ignored = Object.keys(options).filter(
-        (name) => options[name as keyof GetUrlOptions] !== undefined,
-      );
-      if (ignored.length > 0) {
-        throw new Error(
-          `${ignored.join(", ")} cannot be used with publicBaseUrl, ` +
-            "because public URLs are not signed",
-        );
-      }
-      return `${publicBaseUrl.replace(/\/+$/, "")}/${blobPath(key)}`;
-    }
+    if (publicBaseUrl) return publicUrl(publicBaseUrl, key, options);
     const {
       downloadFilename,
       expiresIn: expiresInOption,
@@ -393,6 +383,24 @@ export class AzureBlob {
 
 function internalExpiry(): number {
   return Date.now() + INTERNAL_URL_EXPIRES_IN * 1000;
+}
+
+/** An unsigned URL under `publicBaseUrl`, which cannot carry any options. */
+function publicUrl(
+  publicBaseUrl: string,
+  key: string,
+  options: GetUrlOptions,
+): string {
+  const ignored = Object.keys(options).filter(
+    (name) => options[name as keyof GetUrlOptions] !== undefined,
+  );
+  if (ignored.length > 0) {
+    throw new Error(
+      `${ignored.join(", ")} cannot be used with publicBaseUrl, ` +
+        "because public URLs are not signed",
+    );
+  }
+  return `${publicBaseUrl.replace(/\/+$/, "")}/${blobPath(key)}`;
 }
 
 /**

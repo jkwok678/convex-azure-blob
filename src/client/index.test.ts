@@ -504,6 +504,9 @@ describe("getUrl", () => {
     await expect(
       t.query(api.files.getPublicUrl, { key: "k", expiresIn: 60 }),
     ).rejects.toThrow("expiresIn cannot be used with publicBaseUrl");
+    await expect(t.query(api.files.getPublicUrl, { key: "" })).rejects.toThrow(
+      "key must not be empty",
+    );
   });
 });
 

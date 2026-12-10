@@ -70,20 +70,22 @@ export const list = query({
     const { numItems, cursor } = args.paginationOpts;
     const prefix = args.prefix ?? "";
     const limit = Math.max(1, Math.floor(numItems));
-    // Keys sharing a prefix sort together, starting at the prefix itself. A
-    // cursor from before the prefix (or from another listing) must not widen
-    // the range, so start at whichever is later.
+    // Keys sharing a prefix sort together, from the prefix itself up to (but
+    // not including) its successor. A cursor from before the prefix, or from
+    // another listing, must not widen the range, so start at the later one.
+    const upper = prefix ? prefixEnd(prefix) : null;
     const docs = await ctx.db
       .query("blobs")
       .withIndex("by_container_and_key", (q) => {
         const inContainer = q.eq("container", args.container);
-        return cursor !== null && cursor >= prefix
-          ? inContainer.gt("key", cursor)
-          : inContainer.gte("key", prefix);
+        const from =
+          cursor !== null && cursor >= prefix
+            ? inContainer.gt("key", cursor)
+            : inContainer.gte("key", prefix);
+        return upper === null ? from : from.lt("key", upper);
       })
       .take(limit + 1);
-    // The first key without the prefix marks the end of the range, so this
-    // reads at most one row more than it returns.
+    // Only needed when the prefix has no simple successor (see prefixEnd).
     const end = docs.findIndex((doc) => !doc.key.startsWith(prefix));
     const matching = end === -1 ? docs : docs.slice(0, end);
     const page = matching.slice(0, limit).map(toBlob);
@@ -94,6 +96,19 @@ export const list = query({
     };
   },
 });
+
+/**
+ * The smallest string greater than every string starting with `prefix`: the
+ * prefix with its last character incremented. Returns null in the rare cases
+ * where that is not a plain character (a surrogate, or the end of a range),
+ * and the caller then stops at the first key without the prefix instead.
+ */
+function prefixEnd(prefix: string): string | null {
+  const last = prefix.charCodeAt(prefix.length - 1);
+  const next = last + 1;
+  if ((last >= 0xd7ff && last <= 0xdfff) || next > 0xffff) return null;
+  return prefix.slice(0, -1) + String.fromCharCode(next);
+}
 
 /** Removes a blob's metadata. Returns whether a row existed. */
 export const remove = mutation({
