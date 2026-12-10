@@ -3,15 +3,10 @@ import { internal } from "./_generated/api.js";
 import {
   internalAction,
   internalMutation,
-  internalQuery,
   mutation,
 } from "./_generated/server.js";
 import { deletePendingUpload, findBlob, findPendingUpload } from "./lib.js";
-import {
-  pendingUploadFields,
-  uploadContextValidator,
-  uploadLimitFields,
-} from "./schema.js";
+import { uploadContextValidator, uploadLimitFields } from "./schema.js";
 
 /**
  * How long a sync may hold an upload before another sync, or the cleanup job,
@@ -87,14 +82,21 @@ export const claim = mutation({
   },
   returns: v.object({
     id: v.id("pendingUploads"),
+    /** Identifies this claim, so a stale sync cannot release a newer one. */
+    claimedAt: v.number(),
     owner: v.optional(v.string()),
     ...uploadLimitFields,
     context: v.optional(uploadContextValidator),
   }),
   handler: async (ctx, args) => {
     const pending = await findPendingUpload(ctx, args.container, args.key);
-    // The same error for a wrong token, so it cannot be used to probe keys.
-    if (!pending || pending.token !== args.token) {
+    // The same error for a wrong token, so it cannot be used to probe keys,
+    // and once the cleanup has started, since the upload has then expired.
+    if (
+      !pending ||
+      pending.token !== args.token ||
+      pending.status === "cleaning"
+    ) {
       throw new ConvexError(
         `No pending upload for key "${args.key}": it was already synced, ` +
           "has expired, or the upload token is wrong",
@@ -116,6 +118,7 @@ export const claim = mutation({
     });
     return {
       id: pending._id,
+      claimedAt: now,
       owner: pending.owner,
       maxSize: pending.maxSize,
       allowedContentTypes: pending.allowedContentTypes,
@@ -132,13 +135,22 @@ export const claim = mutation({
 export const release = mutation({
   args: {
     id: v.id("pendingUploads"),
+    /** From `claim`. */
+    claimedAt: v.number(),
     succeeded: v.boolean(),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
     const pending = await ctx.db.get("pendingUploads", args.id);
     // Gone if `onUpload` deleted the blob itself, which settles the upload.
-    if (!pending) return null;
+    // Otherwise it must still be this claim: if the lease ran out, another
+    // sync or the cleanup owns it now.
+    if (
+      pending?.status !== "syncing" ||
+      pending.syncStartedAt !== args.claimedAt
+    ) {
+      return null;
+    }
     if (args.succeeded) {
       await deletePendingUpload(ctx, pending);
       return null;
@@ -153,17 +165,38 @@ export const release = mutation({
   },
 });
 
-export const getForCleanup = internalQuery({
+/**
+ * Takes an upload over for cleanup, unless a sync holds it. In the same
+ * transaction as `claim` would be, so a sync can never start once the
+ * cleanup has, and the cleanup never deletes a blob a sync is recording.
+ */
+export const startCleanup = internalMutation({
   args: { id: v.id("pendingUploads") },
   returns: v.union(
-    v.null(),
+    v.object({ kind: v.literal("done") }),
+    v.object({ kind: v.literal("wait"), until: v.number() }),
     v.object({
-      _id: v.id("pendingUploads"),
-      _creationTime: v.number(),
-      ...pendingUploadFields,
+      kind: v.literal("clean"),
+      key: v.string(),
+      issuedAt: v.number(),
     }),
   ),
-  handler: async (ctx, args) => await ctx.db.get("pendingUploads", args.id),
+  handler: async (ctx, args) => {
+    const pending = await ctx.db.get("pendingUploads", args.id);
+    if (!pending) return { kind: "done" as const };
+    const leaseEnds = (pending.syncStartedAt ?? 0) + SYNC_LEASE_MS;
+    if (pending.status === "syncing" && leaseEnds > Date.now()) {
+      return { kind: "wait" as const, until: leaseEnds };
+    }
+    if (pending.status !== "cleaning") {
+      await ctx.db.patch("pendingUploads", pending._id, { status: "cleaning" });
+    }
+    return {
+      kind: "clean" as const,
+      key: pending.key,
+      issuedAt: pending._creationTime,
+    };
+  },
 });
 
 /**
@@ -174,20 +207,19 @@ export const cleanup = internalAction({
   args: { id: v.id("pendingUploads"), url: v.string(), attempt: v.number() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const pending = await ctx.runQuery(internal.uploads.getForCleanup, {
+    const pending = await ctx.runMutation(internal.uploads.startCleanup, {
       id: args.id,
     });
-    if (!pending) return null;
-    const leaseEnds = (pending.syncStartedAt ?? 0) + SYNC_LEASE_MS;
-    if (pending.status === "syncing" && leaseEnds > Date.now()) {
+    if (pending.kind === "done") return null;
+    if (pending.kind === "wait") {
       // A sync is still running. Check again once it must have finished.
       await ctx.runMutation(internal.uploads.reschedule, {
         ...args,
-        runAt: leaseEnds,
+        runAt: pending.until,
       });
       return null;
     }
-    const outcome = await deleteUnsyncedBlob(args.url, pending._creationTime);
+    const outcome = await deleteUnsyncedBlob(args.url, pending.issuedAt);
     if (outcome.kind === "retry") {
       if (args.attempt + 1 < MAX_CLEANUP_ATTEMPTS) {
         await ctx.runMutation(internal.uploads.reschedule, {

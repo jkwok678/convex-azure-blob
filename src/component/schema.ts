@@ -45,9 +45,14 @@ export const pendingUploadFields = {
   expiresAt: v.number(),
   /**
    * `syncing` while an action is reading the blob and running `onUpload`, so
-   * that concurrent syncs of the same key cannot both succeed.
+   * that concurrent syncs of the same key cannot both succeed. `cleaning` once
+   * the cleanup job has taken the upload over, after which it cannot sync.
    */
-  status: v.union(v.literal("pending"), v.literal("syncing")),
+  status: v.union(
+    v.literal("pending"),
+    v.literal("syncing"),
+    v.literal("cleaning"),
+  ),
   /** When the current sync started, so a crashed sync can be taken over. */
   syncStartedAt: v.optional(v.number()),
   /** The scheduled job that deletes the blob if it is never synced. */

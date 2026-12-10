@@ -122,6 +122,9 @@ const { api, createTest } = app.defineModules({
       checkUpload: async (ctx, hints) => {
         await requireUser(ctx);
         if (hints.fileName === "virus.exe") throw new Error("No executables");
+        if (hints.fileName === "avatar-undefined.png") {
+          return { maxSize: undefined };
+        }
         if (hints.fileName?.startsWith("avatar")) {
           return {
             key: `avatars/${hints.fileName}`,
@@ -446,6 +449,25 @@ describe("upload limits", () => {
     expect(uploads).toHaveLength(1);
   });
 
+  test("rejects nonsense sizes before checkUpload sees them", async () => {
+    const t = asUser();
+    for (const size of [-1, 1.5, Number.MAX_VALUE]) {
+      await expect(
+        t.mutation(api.files.generateUploadUrl, { size }),
+      ).rejects.toThrow("Invalid file size");
+    }
+  });
+
+  test("a limit checkUpload leaves undefined falls back to clientApi's", async () => {
+    const t = asUser();
+    await expect(
+      t.mutation(api.files.generateUploadUrl, {
+        fileName: "avatar-undefined.png",
+        size: 101,
+      }),
+    ).rejects.toThrow("File is too large");
+  });
+
   test("validates limits when they are given", async () => {
     expect(() =>
       azureBlob.clientApi({
@@ -470,6 +492,15 @@ describe("orphaned uploads", () => {
     // Signed for reading and deleting only this blob.
     expect(deletes[0].url.pathname).toBe(`/c1/${key}`);
     expect(deletes[0].url.searchParams.get("sp")).toBe("rd");
+  });
+
+  test("hand the cleanup a URL that is not valid while the upload is", async () => {
+    const t = asUser();
+    await upload(t);
+    await runScheduled(t);
+    const head = requests.find((r) => r.method === "HEAD")!;
+    // The upload URL expires at 10:35:30 and the cleanup is due 5 minutes later.
+    expect(head.url.searchParams.get("st")).toBe("2026-11-12T10:39:30Z");
   });
 
   test("are not deleted once synced", async () => {

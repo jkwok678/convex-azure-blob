@@ -212,6 +212,7 @@ until its blob is deleted.
 ```ts
 import { uploadHintsValidator } from "convex-azure-blob";
 
+// convex/avatars.ts
 export const generateAvatarUploadUrl = mutation({
   args: uploadHintsValidator.fields,
   handler: async (ctx, hints) => {
@@ -237,8 +238,17 @@ export const syncAvatar = action({
 });
 ```
 
-`useUploadFile` works with any pair of functions with these arguments and
-results.
+Pass them to `useUploadFile` under the names it expects:
+
+```tsx
+const uploadAvatar = useUploadFile({
+  generateUploadUrl: api.avatars.generateAvatarUploadUrl,
+  syncMetadata: api.avatars.syncAvatar,
+});
+```
+
+Any mutation that takes the hints and returns `{ url, key, uploadToken }`, and
+any action that takes `{ key, uploadToken }`, will do.
 
 ## Serving files
 

@@ -25,11 +25,12 @@ export type UploadApi = {
     UploadHints,
     UploadUrl
   >;
+  // The result is ignored, so any action with these arguments will do.
   syncMetadata: FunctionReference<
     "action",
     "public",
     { key: string; uploadToken: string },
-    null
+    unknown
   >;
 };
 
@@ -47,7 +48,10 @@ export async function uploadFile(
   file: Blob,
   functions: {
     generateUploadUrl: (hints: UploadHints) => Promise<UploadUrl>;
-    syncMetadata: (args: { key: string; uploadToken: string }) => Promise<null>;
+    syncMetadata: (args: {
+      key: string;
+      uploadToken: string;
+    }) => Promise<unknown>;
   },
 ): Promise<string> {
   const { url, key, uploadToken } = await functions.generateUploadUrl(

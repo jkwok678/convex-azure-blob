@@ -97,6 +97,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         { container: string; key: string; owner?: string; token: string },
         {
           allowedContentTypes?: Array<string>;
+          claimedAt: number;
           context?: Record<string, any>;
           id: string;
           maxSize?: number;
@@ -125,7 +126,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       release: FunctionReference<
         "mutation",
         "internal",
-        { id: string; succeeded: boolean },
+        { claimedAt: number; id: string; succeeded: boolean },
         null,
         Name
       >;

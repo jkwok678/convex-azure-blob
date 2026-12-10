@@ -137,6 +137,8 @@ const DEFAULT_UPLOAD_CLEANUP_DELAY = 5 * 60;
  * is due, in seconds, to leave room for retries.
  */
 const CLEANUP_URL_GRACE = 24 * 60 * 60;
+/** How far Azure's clock may run behind Convex's, in milliseconds. */
+const CLOCK_SKEW_ALLOWANCE = 60 * 1000;
 const DEFAULT_READ_URL_EXPIRES_IN = 60 * 60;
 /** Lifetime of the URLs this library signs for its own requests, in seconds. */
 const INTERNAL_URL_EXPIRES_IN = 5 * 60;
@@ -192,11 +194,11 @@ export class AzureBlob {
     key: string,
     permissions: BlobSasPermission | "rd",
     expiresOn: number,
-    responseHeaders?: SasResponseHeaders,
+    extra?: SasResponseHeaders & { startsOn?: number },
   ): Promise<string> {
     return await generateBlobSasUrl({
       ...this.config(),
-      ...responseHeaders,
+      ...extra,
       blobName: key,
       permissions,
       expiresOn,
@@ -238,10 +240,13 @@ export class AzureBlob {
     const expiresAt = Date.now() + expiresIn * 1000;
     const cleanupAt = expiresAt + cleanupDelay * 1000;
     const url = await this.signedUrl(key, "c", expiresAt);
+    // Handed to the cleanup job, so it is only valid from just before the
+    // cleanup is due, never while the upload URL is.
     const cleanupUrl = await this.signedUrl(
       key,
       "rd",
       cleanupAt + CLEANUP_URL_GRACE * 1000,
+      { startsOn: Math.max(expiresAt, cleanupAt - CLOCK_SKEW_ALLOWANCE) },
     );
     const uploadToken = randomToken();
     await ctx.runMutation(this.component.uploads.create, {
@@ -330,7 +335,7 @@ export class AzureBlob {
     } = {},
   ): Promise<BlobMetadata> {
     const { key } = args;
-    const { id, owner, context, ...limits } = await ctx.runMutation(
+    const { id, claimedAt, owner, context, ...limits } = await ctx.runMutation(
       this.component.uploads.claim,
       {
         container: this.containerName,
@@ -340,7 +345,11 @@ export class AzureBlob {
       },
     );
     const release = (succeeded: boolean) =>
-      ctx.runMutation(this.component.uploads.release, { id, succeeded });
+      ctx.runMutation(this.component.uploads.release, {
+        id,
+        claimedAt,
+        succeeded,
+      });
     let succeeded = false;
     try {
       const blob = await this.readProperties(key);
@@ -530,8 +539,21 @@ export class AzureBlob {
           uploadToken: v.string(),
         }),
         handler: async (ctx: GenericMutationCtx<DataModel>, hints) => {
+          // Hints are untrusted, but checkUpload may do arithmetic on them.
+          if (
+            hints.size !== undefined &&
+            !(Number.isSafeInteger(hints.size) && hints.size >= 0)
+          ) {
+            throw new ConvexError("Invalid file size");
+          }
           const fromCheck = (await opts.checkUpload(ctx, hints)) ?? {};
-          const options = { maxSize, allowedContentTypes, ...fromCheck };
+          // An explicitly undefined limit falls back, rather than lifting it.
+          const options = {
+            ...fromCheck,
+            maxSize: fromCheck.maxSize ?? maxSize,
+            allowedContentTypes:
+              fromCheck.allowedContentTypes ?? allowedContentTypes,
+          };
           // Fail before any bytes are sent if the browser's own description
           // of the file already breaks the limits.
           const violation = limitViolation(hints, options);
@@ -654,7 +676,10 @@ export type ClientApiOptions<
     hints: UploadHints,
   ) => void | UploadSettings | Promise<void | UploadSettings>;
   /** Runs before a blob's metadata is returned. */
-  checkRead: (ctx: CheckCtx<DataModel>, key: string) => void | Promise<void>;
+  checkRead: (
+    ctx: GenericQueryCtx<DataModel>,
+    key: string,
+  ) => void | Promise<void>;
   /** Runs before a blob is deleted. */
   checkDelete: (ctx: CheckCtx<DataModel>, key: string) => void | Promise<void>;
   /**

@@ -87,12 +87,48 @@ describe("uploads", () => {
     await t.mutation(api.uploads.claim, claimArgs);
   });
 
+  test("a sync whose lease ran out cannot release the claim that replaced it", async () => {
+    const t = initConvexTest();
+    await t.mutation(api.uploads.create, pending);
+    const stale = await t.mutation(api.uploads.claim, claimArgs);
+    vi.setSystemTime(NOW + SYNC_LEASE_MS + 1);
+    const current = await t.mutation(api.uploads.claim, claimArgs);
+    await t.mutation(api.blobs.upsert, blob);
+    await t.mutation(api.uploads.release, {
+      id: stale.id,
+      claimedAt: stale.claimedAt,
+      succeeded: false,
+    });
+    expect(await t.query(api.blobs.get, { container: "c1", key: "k" })).toEqual(
+      blob,
+    );
+    expect(await pendingRows(t)).toMatchObject([
+      { status: "syncing", syncStartedAt: current.claimedAt },
+    ]);
+  });
+
+  test("a sync cannot start once the cleanup has", async () => {
+    const t = initConvexTest();
+    await t.mutation(api.uploads.create, pending);
+    // Azure is slow to answer the cleanup's HEAD; a sync arrives meanwhile.
+    let claimDuringCleanup: Promise<unknown> | undefined;
+    fetchMock.mockImplementation(async () => {
+      claimDuringCleanup ??= t
+        .mutation(api.uploads.claim, claimArgs)
+        .catch((error: Error) => error.message);
+      return new Response(null, { status: 404 });
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await claimDuringCleanup).toMatch('No pending upload for key "k"');
+    expect(await pendingRows(t)).toEqual([]);
+  });
+
   test("a failed sync goes back to pending and drops its metadata", async () => {
     const t = initConvexTest();
     await t.mutation(api.uploads.create, pending);
-    const { id } = await t.mutation(api.uploads.claim, claimArgs);
+    const { id, claimedAt } = await t.mutation(api.uploads.claim, claimArgs);
     await t.mutation(api.blobs.upsert, blob);
-    await t.mutation(api.uploads.release, { id, succeeded: false });
+    await t.mutation(api.uploads.release, { id, claimedAt, succeeded: false });
     expect(
       await t.query(api.blobs.get, { container: "c1", key: "k" }),
     ).toBeNull();
@@ -103,9 +139,9 @@ describe("uploads", () => {
   test("a successful sync forgets the upload and cancels its cleanup", async () => {
     const t = initConvexTest();
     await t.mutation(api.uploads.create, pending);
-    const { id } = await t.mutation(api.uploads.claim, claimArgs);
+    const { id, claimedAt } = await t.mutation(api.uploads.claim, claimArgs);
     await t.mutation(api.blobs.upsert, blob);
-    await t.mutation(api.uploads.release, { id, succeeded: true });
+    await t.mutation(api.uploads.release, { id, claimedAt, succeeded: true });
     expect(await pendingRows(t)).toEqual([]);
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect(fetchMock).not.toHaveBeenCalled();
