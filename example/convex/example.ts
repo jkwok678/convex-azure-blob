@@ -1,14 +1,8 @@
 import { v } from "convex/values";
 import { AzureBlob } from "convex-azure-blob";
-import type { CheckCtx } from "convex-azure-blob";
 import { components, internal } from "./_generated/api.js";
 import type { DataModel } from "./_generated/dataModel.js";
-import {
-  internalMutation,
-  internalQuery,
-  mutation,
-  query,
-} from "./_generated/server.js";
+import { internalMutation, mutation, query } from "./_generated/server.js";
 import type { QueryCtx } from "./_generated/server.js";
 import type { Auth } from "convex/server";
 
@@ -27,16 +21,13 @@ async function getUserId(ctx: { auth: Auth }): Promise<string> {
   return identity?.tokenIdentifier ?? "anonymous";
 }
 
-async function requireOwner(
-  ctx: CheckCtx<DataModel>,
-  key: string,
-): Promise<void> {
-  const owner: string | null = await ctx.runQuery(internal.example.ownerOf, {
-    key,
-  });
-  if (owner === null || owner !== (await getUserId(ctx))) {
+/** Returns the current user's image with this key, or throws. */
+async function requireOwner(ctx: QueryCtx, key: string) {
+  const image = await findImage(ctx, key);
+  if (!image || image.owner !== (await getUserId(ctx))) {
     throw new Error("Not your image");
   }
+  return image;
 }
 
 // The functions the `useUploadFile` hook calls from the browser.
@@ -107,10 +98,7 @@ export const deleteImage = mutation({
   args: { key: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const image = await findImage(ctx, args.key);
-    if (!image || image.owner !== (await getUserId(ctx))) {
-      throw new Error("Not your image");
-    }
+    const image = await requireOwner(ctx, args.key);
     await azureBlob.deleteObject(ctx, args.key);
     await ctx.db.delete("images", image._id);
     return null;
@@ -123,15 +111,6 @@ async function findImage(ctx: QueryCtx, key: string) {
     .withIndex("by_key", (q) => q.eq("key", key))
     .unique();
 }
-
-export const ownerOf = internalQuery({
-  args: { key: v.string() },
-  returns: v.union(v.string(), v.null()),
-  handler: async (ctx, args) => {
-    const image = await findImage(ctx, args.key);
-    return image?.owner ?? null;
-  },
-});
 
 export const saveImage = internalMutation({
   args: { key: v.string(), owner: v.string() },

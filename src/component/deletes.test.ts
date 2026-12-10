@@ -42,6 +42,24 @@ describe("deletes", () => {
     expect(await queued(t)).toEqual([]);
   });
 
+  test("a repeated delete keeps the ETag of the first", async () => {
+    const t = initConvexTest();
+    await t.mutation(api.blobs.upsert, {
+      ...target,
+      size: 1,
+      etag: '"0x1"',
+      lastModified: 0,
+    });
+    await t.mutation(api.deletes.enqueue, { ...target, url });
+    await t.mutation(api.deletes.enqueue, { ...target, url });
+    expect(await queued(t)).toMatchObject([{ etag: '"0x1"' }]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1]?.headers).toEqual({
+      "If-Match": '"0x1"',
+    });
+  });
+
   test("gives up after repeated transient failures", async () => {
     const t = initConvexTest();
     vi.spyOn(console, "error").mockImplementation(() => {});

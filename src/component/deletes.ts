@@ -8,7 +8,13 @@ import {
   mutation,
   query,
 } from "./_generated/server.js";
-import { azureRequest, findBlob, retryDelay, settleKey } from "./lib.js";
+import {
+  azureRequest,
+  findBlob,
+  findPendingDelete,
+  retryDelay,
+  settleKey,
+} from "./lib.js";
 
 const MAX_ATTEMPTS = 10;
 const INITIAL_RETRY_DELAY_MS = 5 * 1000;
@@ -33,11 +39,14 @@ export const enqueue = mutation({
   handler: async (ctx, { url, ...args }) => {
     const blob = await findBlob(ctx, args.container, args.key);
     if (blob) await ctx.db.delete("blobs", blob._id);
+    // A repeated or retried delete no longer has the metadata, so keep the
+    // ETag the earlier delete recorded, or it would lose its If-Match.
+    const earlier = await findPendingDelete(ctx, args.container, args.key);
     // The delete supersedes a pending upload and any earlier delete.
     await settleKey(ctx, args.container, args.key);
     const id = await ctx.db.insert("pendingDeletes", {
       ...args,
-      etag: blob?.etag,
+      etag: blob?.etag ?? earlier?.etag,
       status: "pending",
       attempts: 0,
     });

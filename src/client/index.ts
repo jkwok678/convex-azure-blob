@@ -124,6 +124,15 @@ export type PendingUpload = {
   context?: UploadContext;
 };
 
+/** A queued delete that gave up, as listed by `listFailedDeletes`. */
+export type FailedDelete = {
+  key: string;
+  /** How many times the delete was tried. */
+  attempts: number;
+  /** Why the last attempt failed, e.g. `403 AuthorizationFailure`. */
+  lastError?: string;
+};
+
 /** Options for `listMetadata`. */
 export type ListMetadataOptions = {
   /** Only list blobs whose key starts with this, e.g. `avatars/`. */
@@ -522,9 +531,7 @@ export class AzureBlob {
   async listFailedDeletes(
     ctx: RunQueryCtx,
     paginationOpts: PaginationOptions,
-  ): Promise<
-    PaginationResult<{ key: string; attempts: number; lastError?: string }>
-  > {
+  ): Promise<PaginationResult<FailedDelete>> {
     return await ctx.runQuery(this.component.deletes.listFailed, {
       container: this.containerName,
       paginationOpts,
@@ -563,8 +570,9 @@ export class AzureBlob {
    * ```
    *
    * The component cannot see who the user is, so every check is required.
-   * Each should throw to deny the request. Uploads are bound to the user who
-   * generated the URL (by `tokenIdentifier`), so only they can sync it.
+   * Each should throw to deny the request; anything it returns is ignored.
+   * Uploads are bound to the user who generated the URL (by
+   * `tokenIdentifier`), so only they can sync it.
    */
   clientApi<DataModel extends GenericDataModel = GenericDataModel>(
     opts: ClientApiOptions<DataModel>,
@@ -717,18 +725,12 @@ export type ClientApiOptions<
     hints: UploadHints,
   ) => void | UploadSettings | Promise<void | UploadSettings>;
   /** Runs before a blob's metadata is returned. */
-  checkRead: (
-    ctx: GenericQueryCtx<DataModel>,
-    key: string,
-  ) => void | Promise<void>;
+  checkRead: (ctx: GenericQueryCtx<DataModel>, key: string) => unknown;
   /**
    * Runs before a blob is deleted, in the same mutation as the delete, so
    * you can also update your own tables atomically.
    */
-  checkDelete: (
-    ctx: GenericMutationCtx<DataModel>,
-    key: string,
-  ) => void | Promise<void>;
+  checkDelete: (ctx: GenericMutationCtx<DataModel>, key: string) => unknown;
   /**
    * Runs in an action once an upload's metadata is synced, exactly once per
    * upload. Use it to link the key to your own tables, via `ctx.runMutation`.
