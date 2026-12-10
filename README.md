@@ -112,7 +112,10 @@ export const azureBlob = new AzureBlob(components.azureBlob);
 
 export const { generateUploadUrl, syncMetadata, getMetadata, deleteObject } =
   azureBlob.clientApi<DataModel>({
-    checkUpload: async (ctx) => {
+    // Optional limits, enforced on what Azure actually stored.
+    maxSize: 5 * 1024 * 1024,
+    allowedContentTypes: ["image/*", "application/pdf"],
+    checkUpload: async (ctx, hints) => {
       if (!(await ctx.auth.getUserIdentity())) throw new Error("Unauthorized");
     },
     checkRead: async (ctx, key) => {
@@ -121,12 +124,8 @@ export const { generateUploadUrl, syncMetadata, getMetadata, deleteObject } =
     checkDelete: async (ctx, key) => {
       // Throw unless this user may delete `key`.
     },
-    onUpload: async (ctx, blob) => {
-      // Runs in an action, once per uploaded key.
-      if (blob.size > 5 * 1024 * 1024) {
-        await azureBlob.deleteObject(ctx, blob.key);
-        throw new Error("File too large");
-      }
+    onUpload: async (ctx, blob, upload) => {
+      // Runs in an action, once per upload, after the limits are checked.
       await ctx.runMutation(internal.files.saveFile, { key: blob.key });
     },
   });
@@ -151,32 +150,95 @@ function Uploader() {
 }
 ```
 
-`useUploadFile` asks for a signed URL, `PUT`s the file to Azure, then calls
-`syncMetadata`, which records the blob's metadata and runs your `onUpload`.
+`useUploadFile` sends the file's size, type and name to `generateUploadUrl`,
+`PUT`s the file to the signed URL it gets back, then calls `syncMetadata`, which
+records the blob's metadata and runs your `onUpload`.
+
+### How an upload is protected
+
+- **Bound to its user.** `generateUploadUrl` returns an `uploadToken` along with
+  the URL, and records the signed-in user (their `tokenIdentifier`). Only a
+  `syncMetadata` call with that token, from that user, can finish the upload.
+- **Synced once.** A sync claims the upload atomically, so concurrent or
+  repeated syncs fail and `onUpload` runs exactly once per upload.
+- **Retryable.** If `onUpload` throws, the sync is undone and can be retried.
+- **Cleaned up.** If an upload is never synced, its blob is deleted from Azure
+  five minutes after the upload URL expires (`uploadCleanupDelay`). A blob that
+  already existed under the same key is never touched.
 
 ### Validating uploads
 
-An upload URL can only say _where_ a file goes. It cannot limit the file's size
-or type, so check `blob.size` and `blob.contentType` in `onUpload`. To reject an
-upload, delete it and throw, as above. Bear in mind the content type is whatever
-the uploader claimed.
+`maxSize` and `allowedContentTypes` are checked twice: against the browser's
+description of the file before the URL is issued, so honest clients fail fast,
+and against the size and type Azure stored before `onUpload` runs. A blob that
+breaks them is deleted and the sync fails. Content types match ignoring case and
+parameters, and `image/*` matches any image type. Bear in mind the content type
+is whatever the uploader sent.
 
-### Choosing your own keys
+`checkUpload` receives the same hints (`size`, `contentType`, `fileName`), which
+are unverified but let you refuse early.
 
-Keys default to a random UUID. To choose one, write your own mutation:
+### Choosing keys, limits and context per upload
+
+`checkUpload` can return settings for the upload: its key, tighter limits, and
+`context` that is handed back to `onUpload`.
 
 ```ts
+checkUpload: async (ctx, hints) => {
+  const user = await requireUser(ctx);
+  return {
+    key: `avatars/${user._id}/${crypto.randomUUID()}`,
+    maxSize: 1024 * 1024,
+    allowedContentTypes: ["image/*"],
+    context: { userId: user._id },
+  };
+},
+onUpload: async (ctx, blob, { context }) => {
+  await ctx.runMutation(internal.users.setAvatar, {
+    userId: context!.userId,
+    key: blob.key,
+  });
+},
+```
+
+Keys default to a random UUID. An upload URL can create its blob but not
+overwrite it, and a key with a blob or a pending upload cannot be issued again
+until its blob is deleted.
+
+### Writing your own upload functions
+
+`clientApi` is built from public methods you can call yourself:
+
+```ts
+import { uploadHintsValidator } from "convex-azure-blob";
+
 export const generateAvatarUploadUrl = mutation({
-  args: {},
-  handler: async (ctx) => {
+  args: uploadHintsValidator.fields,
+  handler: async (ctx, hints) => {
     const userId = await getUserId(ctx);
-    return await azureBlob.generateUploadUrl(`avatars/${userId}/${Date.now()}`);
+    return await azureBlob.generateUploadUrl(ctx, {
+      key: `avatars/${userId}`,
+      maxSize: 1024 * 1024,
+      owner: userId,
+    });
+  },
+});
+
+export const syncAvatar = action({
+  args: { key: v.string(), uploadToken: v.string() },
+  handler: async (ctx, args) => {
+    await azureBlob.syncUpload(ctx, args, {
+      owner: await getUserId(ctx),
+      onUpload: async (blob) => {
+        /* ... */
+      },
+    });
   },
 });
 ```
 
-An upload URL can create its blob but not overwrite it, so each URL is good for
-one upload and a key cannot be reused until its blob is deleted.
+`useUploadFile` works with any pair of functions with these arguments and
+results.
 
 ## Serving files
 
@@ -285,9 +347,10 @@ Metadata lives in a Convex table, so these are ordinary reactive reads that
 never call Azure. `listMetadata` returns blobs in key order, optionally only
 those whose key starts with `prefix`.
 
-Metadata is recorded when `syncMetadata` runs. Blobs written to the container by
+Metadata is recorded when an upload syncs. Blobs written to the container by
 other tools are not tracked until you call `azureBlob.syncMetadata(ctx, key)`
-for them from an action.
+for them from an action. That trusts its caller, so never expose it with a
+client-supplied key; finish browser uploads with `syncUpload` instead.
 
 ## Configuration
 
@@ -299,6 +362,7 @@ const azureBlob = new AzureBlob(components.azureBlob, {
   containerName: "...", // AZURE_STORAGE_CONTAINER
   endpoint: "...", // AZURE_STORAGE_ENDPOINT
   uploadUrlExpiresIn: 15 * 60, // seconds
+  uploadCleanupDelay: 5 * 60, // seconds after an unsynced upload URL expires
   readUrlExpiresIn: 60 * 60, // seconds
   publicBaseUrl: "...", // AZURE_STORAGE_PUBLIC_BASE_URL, see "Public containers"
 });
@@ -318,11 +382,6 @@ npx convex env set AZURE_STORAGE_ENDPOINT http://127.0.0.1:10000/devstoreaccount
 
 - **Single-request uploads.** Files are uploaded in one `PUT`, with no progress
   reporting, retry or resume. This suits files up to a few hundred megabytes.
-- **Orphaned blobs.** If the browser closes after uploading but before
-  `syncMetadata` runs, the blob stays in Azure with no metadata. Nothing cleans
-  these up yet; an
-  [Azure lifecycle rule](https://learn.microsoft.com/azure/storage/blobs/lifecycle-management-overview)
-  can.
 - **Account key only.** Microsoft Entra ID and managed identities are not
   supported yet.
 - **Deletes and syncs need an action**, because they call Azure.

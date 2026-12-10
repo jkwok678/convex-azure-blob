@@ -1,0 +1,330 @@
+import { ConvexError, v } from "convex/values";
+import { internal } from "./_generated/api.js";
+import {
+  internalAction,
+  internalMutation,
+  internalQuery,
+  mutation,
+} from "./_generated/server.js";
+import { deletePendingUpload, findBlob, findPendingUpload } from "./lib.js";
+import {
+  pendingUploadFields,
+  uploadContextValidator,
+  uploadLimitFields,
+} from "./schema.js";
+
+/**
+ * How long a sync may hold an upload before another sync, or the cleanup job,
+ * may take it over. Longer than the longest an action can run.
+ */
+export const SYNC_LEASE_MS = 15 * 60 * 1000;
+
+/**
+ * How far Azure's clock may run behind Convex's before the cleanup job
+ * mistakes the uploaded blob for one that already existed.
+ */
+const CLOCK_SKEW_MS = 60 * 1000;
+
+const MAX_CLEANUP_ATTEMPTS = 8;
+const INITIAL_RETRY_DELAY_MS = 30 * 1000;
+const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
+
+/**
+ * Records an issued upload URL and schedules the cleanup that deletes its blob
+ * if the upload is never synced.
+ */
+export const create = mutation({
+  args: {
+    container: v.string(),
+    key: v.string(),
+    token: v.string(),
+    owner: v.optional(v.string()),
+    ...uploadLimitFields,
+    context: v.optional(uploadContextValidator),
+    expiresAt: v.number(),
+    /** When to delete the blob if it has not been synced by then. */
+    cleanupAt: v.number(),
+    /**
+     * A URL signed for reading and deleting this one blob, valid from before
+     * `cleanupAt` until long enough after it for retries. Components cannot
+     * read the app's credentials, so the cleanup job is handed this instead.
+     */
+    cleanupUrl: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, { cleanupAt, cleanupUrl, ...args }) => {
+    if (await findBlob(ctx, args.container, args.key)) {
+      throw new ConvexError(`Key already in use: ${args.key}`);
+    }
+    if (await findPendingUpload(ctx, args.container, args.key)) {
+      throw new ConvexError(`Key already has a pending upload: ${args.key}`);
+    }
+    const id = await ctx.db.insert("pendingUploads", {
+      ...args,
+      status: "pending",
+    });
+    const cleanupJobId = await ctx.scheduler.runAt(
+      cleanupAt,
+      internal.uploads.cleanup,
+      { id, url: cleanupUrl, attempt: 0 },
+    );
+    await ctx.db.patch("pendingUploads", id, { cleanupJobId });
+    return null;
+  },
+});
+
+/**
+ * Starts syncing an upload: checks the token and owner, and marks it as
+ * syncing so that a concurrent sync of the same key fails.
+ */
+export const claim = mutation({
+  args: {
+    container: v.string(),
+    key: v.string(),
+    token: v.string(),
+    /** The user syncing the upload, if any. */
+    owner: v.optional(v.string()),
+  },
+  returns: v.object({
+    id: v.id("pendingUploads"),
+    owner: v.optional(v.string()),
+    ...uploadLimitFields,
+    context: v.optional(uploadContextValidator),
+  }),
+  handler: async (ctx, args) => {
+    const pending = await findPendingUpload(ctx, args.container, args.key);
+    // The same error for a wrong token, so it cannot be used to probe keys.
+    if (!pending || pending.token !== args.token) {
+      throw new ConvexError(
+        `No pending upload for key "${args.key}": it was already synced, ` +
+          "has expired, or the upload token is wrong",
+      );
+    }
+    if (pending.owner !== undefined && pending.owner !== args.owner) {
+      throw new ConvexError("This upload belongs to another user");
+    }
+    const now = Date.now();
+    if (
+      pending.status === "syncing" &&
+      (pending.syncStartedAt ?? 0) + SYNC_LEASE_MS > now
+    ) {
+      throw new ConvexError(`Upload is already being synced: ${args.key}`);
+    }
+    await ctx.db.patch("pendingUploads", pending._id, {
+      status: "syncing",
+      syncStartedAt: now,
+    });
+    return {
+      id: pending._id,
+      owner: pending.owner,
+      maxSize: pending.maxSize,
+      allowedContentTypes: pending.allowedContentTypes,
+      context: pending.context,
+    };
+  },
+});
+
+/**
+ * Ends a sync started by `claim`. On success the pending upload is forgotten.
+ * On failure it goes back to pending so the sync can be retried before the
+ * cleanup job deletes the blob, and any metadata the sync recorded is removed.
+ */
+export const release = mutation({
+  args: {
+    id: v.id("pendingUploads"),
+    succeeded: v.boolean(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const pending = await ctx.db.get("pendingUploads", args.id);
+    // Gone if `onUpload` deleted the blob itself, which settles the upload.
+    if (!pending) return null;
+    if (args.succeeded) {
+      await deletePendingUpload(ctx, pending);
+      return null;
+    }
+    const blob = await findBlob(ctx, pending.container, pending.key);
+    if (blob) await ctx.db.delete("blobs", blob._id);
+    await ctx.db.patch("pendingUploads", pending._id, {
+      status: "pending",
+      syncStartedAt: undefined,
+    });
+    return null;
+  },
+});
+
+export const getForCleanup = internalQuery({
+  args: { id: v.id("pendingUploads") },
+  returns: v.union(
+    v.null(),
+    v.object({
+      _id: v.id("pendingUploads"),
+      _creationTime: v.number(),
+      ...pendingUploadFields,
+    }),
+  ),
+  handler: async (ctx, args) => await ctx.db.get("pendingUploads", args.id),
+});
+
+/**
+ * Deletes a blob that was uploaded but never synced, once its upload URL has
+ * expired. Retries with backoff if Azure is unavailable.
+ */
+export const cleanup = internalAction({
+  args: { id: v.id("pendingUploads"), url: v.string(), attempt: v.number() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const pending = await ctx.runQuery(internal.uploads.getForCleanup, {
+      id: args.id,
+    });
+    if (!pending) return null;
+    const leaseEnds = (pending.syncStartedAt ?? 0) + SYNC_LEASE_MS;
+    if (pending.status === "syncing" && leaseEnds > Date.now()) {
+      // A sync is still running. Check again once it must have finished.
+      await ctx.runMutation(internal.uploads.reschedule, {
+        ...args,
+        runAt: leaseEnds,
+      });
+      return null;
+    }
+    const outcome = await deleteUnsyncedBlob(args.url, pending._creationTime);
+    if (outcome.kind === "retry") {
+      if (args.attempt + 1 < MAX_CLEANUP_ATTEMPTS) {
+        await ctx.runMutation(internal.uploads.reschedule, {
+          ...args,
+          attempt: args.attempt + 1,
+          runAt: Date.now() + retryDelay(args.attempt),
+        });
+        return null;
+      }
+      console.warn(
+        `Gave up deleting unsynced upload "${pending.key}": ${outcome.reason}`,
+      );
+    }
+    await ctx.runMutation(internal.uploads.sweep, {
+      id: args.id,
+      deletedEtag: outcome.kind === "deleted" ? outcome.etag : undefined,
+    });
+    return null;
+  },
+});
+
+export const reschedule = internalMutation({
+  args: {
+    id: v.id("pendingUploads"),
+    url: v.string(),
+    attempt: v.number(),
+    runAt: v.number(),
+  },
+  returns: v.null(),
+  handler: async (ctx, { runAt, ...args }) => {
+    if (!(await ctx.db.get("pendingUploads", args.id))) return null;
+    const cleanupJobId = await ctx.scheduler.runAt(
+      runAt,
+      internal.uploads.cleanup,
+      args,
+    );
+    await ctx.db.patch("pendingUploads", args.id, { cleanupJobId });
+    return null;
+  },
+});
+
+/**
+ * Forgets an upload the cleanup job has dealt with. If a sync crashed after
+ * recording the blob's metadata, that metadata goes too, but only if it is for
+ * the blob that was just deleted.
+ */
+export const sweep = internalMutation({
+  args: { id: v.id("pendingUploads"), deletedEtag: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const pending = await ctx.db.get("pendingUploads", args.id);
+    if (!pending) return null;
+    await ctx.db.delete("pendingUploads", pending._id);
+    const blob = await findBlob(ctx, pending.container, pending.key);
+    if (blob && blob.etag === args.deletedEtag) {
+      await ctx.db.delete("blobs", blob._id);
+    }
+    return null;
+  },
+});
+
+type CleanupOutcome =
+  | { kind: "deleted"; etag: string }
+  | { kind: "nothing" }
+  | { kind: "retry"; reason: string };
+
+/**
+ * Deletes the blob at `url` if it was created after the upload was issued.
+ * An older blob with the same key was not written by this upload, so it is
+ * left alone. `If-Match` makes sure the blob deleted is the one inspected.
+ */
+async function deleteUnsyncedBlob(
+  url: string,
+  issuedAt: number,
+): Promise<CleanupOutcome> {
+  const head = await request(url, { method: "HEAD" });
+  if (!(head instanceof Response)) {
+    return head.kind === "gone" ? { kind: "nothing" } : head;
+  }
+  const etag = head.headers.get("etag");
+  if (!etag || !createdSince(head.headers, issuedAt))
+    return { kind: "nothing" };
+  const response = await request(url, {
+    method: "DELETE",
+    headers: { "If-Match": etag },
+  });
+  // A 412 means the blob changed after it was inspected: not ours to delete.
+  return response instanceof Response || response.kind === "gone"
+    ? { kind: "deleted", etag }
+    : response;
+}
+
+/**
+ * Makes a request, returning the response if it succeeded and otherwise how
+ * the cleanup should proceed.
+ */
+async function request(
+  url: string,
+  init: RequestInit,
+): Promise<Response | CleanupOutcome | { kind: "gone" }> {
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch (error) {
+    return { kind: "retry", reason: String(error) };
+  }
+  if (response.ok) return response;
+  if (response.status === 404 || response.status === 412) {
+    return { kind: "gone" };
+  }
+  return failure(response);
+}
+
+/** Whether Azure created the blob no earlier than `issuedAt`. */
+function createdSince(headers: Headers, issuedAt: number): boolean {
+  const created = Date.parse(
+    headers.get("x-ms-creation-time") ?? headers.get("last-modified") ?? "",
+  );
+  return created >= issuedAt - CLOCK_SKEW_MS;
+}
+
+/** Retries throttling and server errors; anything else will not improve. */
+function failure(response: Response): CleanupOutcome {
+  const reason =
+    `${response.status} ${response.headers.get("x-ms-error-code") ?? ""}`.trim();
+  if (response.status === 429 || response.status >= 500) {
+    return { kind: "retry", reason };
+  }
+  console.warn(`Cleanup of an unsynced upload failed: ${reason}`);
+  return { kind: "nothing" };
+}
+
+/** Exponential backoff with jitter. */
+function retryDelay(attempt: number): number {
+  const delay = Math.min(
+    INITIAL_RETRY_DELAY_MS * 2 ** attempt,
+    MAX_RETRY_DELAY_MS,
+  );
+  return delay / 2 + Math.random() * (delay / 2);
+}

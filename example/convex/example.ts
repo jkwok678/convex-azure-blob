@@ -1,4 +1,4 @@
-import { ConvexError, v } from "convex/values";
+import { v } from "convex/values";
 import { AzureBlob } from "convex-azure-blob";
 import type { CheckCtx } from "convex-azure-blob";
 import { components, internal } from "./_generated/api.js";
@@ -42,20 +42,23 @@ async function requireOwner(
 // The functions the `useUploadFile` hook calls from the browser.
 export const { generateUploadUrl, syncMetadata, getMetadata } =
   azureBlob.clientApi<DataModel>({
+    // Checked against the browser's description of the file before upload,
+    // and against what Azure actually stored before `onUpload` runs. A file
+    // that breaks them is deleted.
+    maxSize: MAX_IMAGE_BYTES,
+    allowedContentTypes: ["image/*"],
     checkUpload: async (ctx) => {
       // Anyone may upload in this demo. A real app would require sign-in.
-      await getUserId(ctx);
+      const userId = await getUserId(ctx);
+      // Keep each user's images under their own prefix.
+      return {
+        key: `users/${encodeURIComponent(userId)}/${crypto.randomUUID()}`,
+      };
     },
     checkRead: requireOwner,
     checkDelete: requireOwner,
     onUpload: async (ctx, blob) => {
-      // An upload URL cannot limit what is uploaded, so validate here.
-      const isImage = blob.contentType?.startsWith("image/") ?? false;
-      if (!isImage || blob.size > MAX_IMAGE_BYTES) {
-        await azureBlob.deleteObject(ctx, blob.key);
-        // A ConvexError's message reaches the browser in production.
-        throw new ConvexError("Only images up to 5 MB are allowed");
-      }
+      // Only the user who was issued the upload URL can get here.
       await ctx.runMutation(internal.example.saveImage, {
         key: blob.key,
         owner: await getUserId(ctx),

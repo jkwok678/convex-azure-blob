@@ -28,19 +28,36 @@ const app = defineTestApp({
   components: { azureBlob: componentTest },
 });
 const azureBlob = new AzureBlob(app.components.azureBlob, azurite);
+// Upload URLs that expire after a second and are cleaned up straight away.
+const shortLived = new AzureBlob(app.components.azureBlob, {
+  ...azurite,
+  uploadUrlExpiresIn: 1,
+  uploadCleanupDelay: 0,
+});
 const allow = async () => {};
 const { api, createTest } = app.defineModules({
   files: {
     ...azureBlob.clientApi({
+      maxSize: 1024,
       checkUpload: allow,
       checkRead: allow,
       checkDelete: allow,
     }),
     generateUploadUrlFor: app.mutation({
       args: { key: v.string() },
-      handler: async (_ctx, args) => {
-        return await azureBlob.generateUploadUrl(args.key);
+      handler: async (ctx, args) => {
+        return await azureBlob.generateUploadUrl(ctx, { key: args.key });
       },
+    }),
+    syncUpload: app.action({
+      args: { key: v.string(), uploadToken: v.string() },
+      handler: async (ctx, args) => {
+        await azureBlob.syncUpload(ctx, args);
+      },
+    }),
+    generateShortLivedUploadUrl: app.mutation({
+      args: {},
+      handler: async (ctx) => await shortLived.generateUploadUrl(ctx),
     }),
     getUrl: app.query({
       args: {
@@ -82,10 +99,13 @@ function put(url: string, body: string, type = "text/plain") {
 describe("against Azurite", () => {
   test("browser upload, sync, read and delete", async () => {
     const t = createTest();
-    const { url, key } = await t.mutation(api.files.generateUploadUrl, {});
+    const { url, key, uploadToken } = await t.mutation(
+      api.files.generateUploadUrl,
+      {},
+    );
     expect((await put(url, "hello azure", "image/png")).status).toBe(201);
 
-    await t.action(api.files.syncMetadata, { key });
+    await t.action(api.files.syncMetadata, { key, uploadToken });
     const metadata = await t.query(api.files.getMetadata, { key });
     expect(metadata).toMatchObject({
       key,
@@ -149,9 +169,12 @@ describe("against Azurite", () => {
   test("keys with slashes, spaces and non-ASCII characters round-trip", async () => {
     const t = createTest();
     const key = `users/${crypto.randomUUID()}/été photo #1 +(a&b)?.txt`;
-    const { url } = await t.mutation(api.files.generateUploadUrlFor, { key });
+    const { url, uploadToken } = await t.mutation(
+      api.files.generateUploadUrlFor,
+      { key },
+    );
     expect((await put(url, "tricky")).status).toBe(201);
-    await t.action(api.files.syncMetadata, { key });
+    await t.action(api.files.syncUpload, { key, uploadToken });
     expect((await t.query(api.files.getMetadata, { key }))?.size).toBe(6);
     const readUrl = await t.query(api.files.getUrl, { key });
     expect(await (await fetch(readUrl)).text()).toBe("tricky");
@@ -160,9 +183,83 @@ describe("against Azurite", () => {
   });
 
   test("syncing a key that was never uploaded fails", async () => {
+    const t = createTest();
+    const { key, uploadToken } = await t.mutation(
+      api.files.generateUploadUrl,
+      {},
+    );
     await expect(
-      createTest().action(api.files.syncMetadata, { key: "never-uploaded" }),
+      t.action(api.files.syncMetadata, { key, uploadToken }),
     ).rejects.toThrow("Blob not found in Azure");
+  });
+
+  test("concurrent syncs of one upload succeed once", async () => {
+    const t = createTest();
+    const { url, key, uploadToken } = await t.mutation(
+      api.files.generateUploadUrl,
+      {},
+    );
+    expect((await put(url, "once")).status).toBe(201);
+    const results = await Promise.allSettled(
+      [1, 2, 3].map(() =>
+        t.action(api.files.syncMetadata, { key, uploadToken }),
+      ),
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  });
+
+  test("another user cannot sync someone else's upload", async () => {
+    const t = createTest();
+    const { url, key, uploadToken } = await t
+      .withIdentity({ subject: "alice" })
+      .mutation(api.files.generateUploadUrl, {});
+    expect((await put(url, "alice's")).status).toBe(201);
+    await expect(
+      t
+        .withIdentity({ subject: "mallory" })
+        .action(api.files.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow("This upload belongs to another user");
+    expect(await t.query(api.files.getMetadata, { key })).toBeNull();
+  });
+
+  test("an upload over maxSize is deleted from Azure when synced", async () => {
+    const t = createTest();
+    // The browser claims a small file, then sends a large one.
+    const { url, key, uploadToken } = await t.mutation(
+      api.files.generateUploadUrl,
+      { size: 10 },
+    );
+    expect((await put(url, "x".repeat(2000))).status).toBe(201);
+    await expect(
+      t.action(api.files.syncMetadata, { key, uploadToken }),
+    ).rejects.toThrow("File is too large: 2000 bytes, the limit is 1024");
+    const readUrl = await t.query(api.files.getUrl, { key });
+    const read = await fetch(readUrl);
+    expect(read.status).toBe(404);
+    await read.text();
+  });
+
+  test("an upload that is never synced is deleted after its URL expires", async () => {
+    const t = createTest();
+    const { url, key } = await t.mutation(
+      api.files.generateShortLivedUploadUrl,
+      {},
+    );
+    expect((await put(url, "orphan")).status).toBe(201);
+    const readUrl = await t.query(api.files.getUrl, { key });
+    expect((await fetch(readUrl)).status).toBe(200);
+
+    // The cleanup is scheduled for when the URL expires, a second from now.
+    const deadline = Date.now() + 10_000;
+    let status = 200;
+    while (status !== 404 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await t.finishInProgressScheduledFunctions();
+      const response = await fetch(readUrl);
+      status = response.status;
+      await response.arrayBuffer();
+    }
+    expect(status).toBe(404);
   });
 
   test("Azure honours the response headers signed into a read URL", async () => {

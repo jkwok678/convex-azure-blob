@@ -70,7 +70,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       remove: FunctionReference<
         "mutation",
         "internal",
-        { container: string; key: string },
+        { container: string; key: string; settlePendingUpload?: boolean },
         boolean,
         Name
       >;
@@ -83,8 +83,49 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           etag: string;
           key: string;
           lastModified: number;
+          settlePendingUpload?: boolean;
           size: number;
         },
+        null,
+        Name
+      >;
+    };
+    uploads: {
+      claim: FunctionReference<
+        "mutation",
+        "internal",
+        { container: string; key: string; owner?: string; token: string },
+        {
+          allowedContentTypes?: Array<string>;
+          context?: Record<string, any>;
+          id: string;
+          maxSize?: number;
+          owner?: string;
+        },
+        Name
+      >;
+      create: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          allowedContentTypes?: Array<string>;
+          cleanupAt: number;
+          cleanupUrl: string;
+          container: string;
+          context?: Record<string, any>;
+          expiresAt: number;
+          key: string;
+          maxSize?: number;
+          owner?: string;
+          token: string;
+        },
+        null,
+        Name
+      >;
+      release: FunctionReference<
+        "mutation",
+        "internal",
+        { id: string; succeeded: boolean },
         null,
         Name
       >;

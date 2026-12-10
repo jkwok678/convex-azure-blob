@@ -7,14 +7,16 @@ import type {
   PaginationOptions,
   PaginationResult,
 } from "convex/server";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import type { Infer } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
-import { blobFields } from "../component/schema.js";
+import { blobFields, uploadContextValidator } from "../component/schema.js";
 import { blobPath, generateBlobSasUrl } from "../shared/sas.js";
 import type { BlobSasPermission, SasResponseHeaders } from "../shared/sas.js";
+import { assertValidLimits, limitViolation } from "./limits.js";
+import type { UploadLimits } from "./limits.js";
 
-export type { ComponentApi };
+export type { ComponentApi, UploadLimits };
 
 const blobMetadataValidator = v.object(blobFields);
 
@@ -36,6 +38,12 @@ export type AzureBlobOptions = {
   endpoint?: string;
   /** How long upload URLs stay valid, in seconds. Defaults to 15 minutes. */
   uploadUrlExpiresIn?: number;
+  /**
+   * How long after an upload URL expires to delete its blob if the upload was
+   * never synced, in seconds. Defaults to 5 minutes. The grace period lets a
+   * sync that started just before expiry finish.
+   */
+  uploadCleanupDelay?: number;
   /** How long read URLs stay valid, in seconds. Defaults to 1 hour. */
   readUrlExpiresIn?: number;
   /**
@@ -65,6 +73,57 @@ export type GetUrlOptions = {
   "cacheControl" | "contentDisposition" | "contentType"
 >;
 
+/** Options for `generateUploadUrl`. */
+export type UploadUrlOptions = UploadLimits & {
+  /** The blob name. Defaults to a random UUID. */
+  key?: string;
+  /**
+   * How long the URL stays valid, in seconds. Defaults to the client's
+   * `uploadUrlExpiresIn`, or 15 minutes.
+   */
+  expiresIn?: number;
+  /** Data to keep with the upload and pass back to `onUpload`. */
+  context?: UploadContext;
+  /**
+   * The user the upload is for, such as their `tokenIdentifier`. If set, only
+   * a sync with the same `owner` succeeds. `clientApi` sets this for you.
+   */
+  owner?: string;
+};
+
+/** Data an app attaches to an upload, returned to it when the upload syncs. */
+export type UploadContext = Infer<typeof uploadContextValidator>;
+
+/** What `generateUploadUrl` returns, for the browser to upload with. */
+export type UploadUrl = {
+  /** Where to `PUT` the file, with the header `x-ms-blob-type: BlockBlob`. */
+  url: string;
+  /** The key the blob will have. */
+  key: string;
+  /** A secret that proves to `syncUpload` that the caller was issued the URL. */
+  uploadToken: string;
+};
+
+/**
+ * What the browser says about a file before uploading it. Unverified: use it
+ * to reject bad uploads early, not to trust them. Azure's own size and type
+ * are checked against the limits when the upload syncs.
+ */
+export const uploadHintsValidator = v.object({
+  size: v.optional(v.number()),
+  contentType: v.optional(v.string()),
+  fileName: v.optional(v.string()),
+});
+export type UploadHints = Infer<typeof uploadHintsValidator>;
+
+/** The upload a synced blob came from, as passed to `onUpload`. */
+export type PendingUpload = {
+  /** The user the upload was issued to, if any. */
+  owner?: string;
+  /** The `context` passed when the upload URL was generated. */
+  context?: UploadContext;
+};
+
 /** Options for `listMetadata`. */
 export type ListMetadataOptions = {
   /** Only list blobs whose key starts with this, e.g. `avatars/`. */
@@ -72,6 +131,12 @@ export type ListMetadataOptions = {
 };
 
 const DEFAULT_UPLOAD_URL_EXPIRES_IN = 15 * 60;
+const DEFAULT_UPLOAD_CLEANUP_DELAY = 5 * 60;
+/**
+ * How long the URL handed to the cleanup job stays valid after the cleanup
+ * is due, in seconds, to leave room for retries.
+ */
+const CLEANUP_URL_GRACE = 24 * 60 * 60;
 const DEFAULT_READ_URL_EXPIRES_IN = 60 * 60;
 /** Lifetime of the URLs this library signs for its own requests, in seconds. */
 const INTERNAL_URL_EXPIRES_IN = 5 * 60;
@@ -125,7 +190,7 @@ export class AzureBlob {
 
   private async signedUrl(
     key: string,
-    permissions: BlobSasPermission,
+    permissions: BlobSasPermission | "rd",
     expiresOn: number,
     responseHeaders?: SasResponseHeaders,
   ): Promise<string> {
@@ -140,24 +205,58 @@ export class AzureBlob {
 
   /**
    * Generates a short-lived URL the browser can `PUT` a file to, with the
-   * header `x-ms-blob-type: BlockBlob`.
+   * header `x-ms-blob-type: BlockBlob`, and records it as a pending upload.
    *
    * The URL can create the blob but not overwrite it, so each URL is good for
-   * one upload. It cannot limit the size or type of what is uploaded: check
-   * those in `onUpload` once the metadata is synced.
+   * one upload. Finish the upload with `syncUpload`, passing the returned
+   * `uploadToken`. If that never happens, the blob is deleted a while after
+   * the URL expires.
    *
-   * @param key The blob name. Defaults to a random UUID.
+   * An upload URL cannot stop the browser sending a larger file or another
+   * type, so `maxSize` and `allowedContentTypes` are enforced when the upload
+   * syncs: a blob that breaks them is deleted and the sync fails.
+   *
+   * Throws if the key already has a blob, a pending upload, or a delete in
+   * progress.
    */
-  async generateUploadUrl(key?: string): Promise<{ url: string; key: string }> {
-    const blobKey = key ?? crypto.randomUUID();
+  async generateUploadUrl(
+    ctx: RunMutationCtx,
+    options: UploadUrlOptions = {},
+  ): Promise<UploadUrl> {
+    assertValidLimits(options);
+    const key = options.key ?? crypto.randomUUID();
     const expiresIn =
-      this.options.uploadUrlExpiresIn ?? DEFAULT_UPLOAD_URL_EXPIRES_IN;
-    const url = await this.signedUrl(
-      blobKey,
-      "c",
-      Date.now() + expiresIn * 1000,
+      options.expiresIn ??
+      this.options.uploadUrlExpiresIn ??
+      DEFAULT_UPLOAD_URL_EXPIRES_IN;
+    if (!(expiresIn > 0)) throw new Error("expiresIn must be positive");
+    const cleanupDelay =
+      this.options.uploadCleanupDelay ?? DEFAULT_UPLOAD_CLEANUP_DELAY;
+    if (!(cleanupDelay >= 0)) {
+      throw new Error("uploadCleanupDelay must not be negative");
+    }
+    const expiresAt = Date.now() + expiresIn * 1000;
+    const cleanupAt = expiresAt + cleanupDelay * 1000;
+    const url = await this.signedUrl(key, "c", expiresAt);
+    const cleanupUrl = await this.signedUrl(
+      key,
+      "rd",
+      cleanupAt + CLEANUP_URL_GRACE * 1000,
     );
-    return { url, key: blobKey };
+    const uploadToken = randomToken();
+    await ctx.runMutation(this.component.uploads.create, {
+      container: this.containerName,
+      key,
+      token: uploadToken,
+      owner: options.owner,
+      maxSize: options.maxSize,
+      allowedContentTypes: options.allowedContentTypes,
+      context: options.context,
+      expiresAt,
+      cleanupAt,
+      cleanupUrl,
+    });
+    return { url, key, uploadToken };
   }
 
   /**
@@ -209,32 +308,110 @@ export class AzureBlob {
   }
 
   /**
+   * Finishes an upload made with a URL from `generateUploadUrl`: reads the
+   * blob's properties from Azure, checks them against the upload's limits,
+   * records them, and runs `onUpload`. Must be called from an action.
+   *
+   * Each upload syncs once. The sync fails if `uploadToken` is wrong, if
+   * `owner` differs from the one the URL was issued to, or if another sync of
+   * the same upload is running. If the blob breaks the limits it is deleted.
+   * If `onUpload` throws, the sync is undone and can be retried until the
+   * cleanup deletes the blob.
+   */
+  async syncUpload(
+    ctx: RunActionCtx,
+    args: { key: string; uploadToken: string },
+    options: {
+      owner?: string;
+      onUpload?: (
+        blob: BlobMetadata,
+        upload: PendingUpload,
+      ) => void | Promise<void>;
+    } = {},
+  ): Promise<BlobMetadata> {
+    const { key } = args;
+    const { id, owner, context, ...limits } = await ctx.runMutation(
+      this.component.uploads.claim,
+      {
+        container: this.containerName,
+        key,
+        token: args.uploadToken,
+        owner: options.owner,
+      },
+    );
+    const release = (succeeded: boolean) =>
+      ctx.runMutation(this.component.uploads.release, { id, succeeded });
+    let succeeded = false;
+    try {
+      const blob = await this.readProperties(key);
+      if (!blob) throw new ConvexError(`Blob not found in Azure: ${key}`);
+      const violation = limitViolation(blob, limits, {
+        requireContentType: true,
+      });
+      if (violation) {
+        try {
+          await this.deleteFromAzure(key, blob.etag);
+          await ctx.runMutation(this.component.blobs.remove, {
+            container: blob.container,
+            key,
+            settlePendingUpload: true,
+          });
+        } catch {
+          // The upload stays pending, so the cleanup job deletes it later.
+        }
+        throw new ConvexError(violation);
+      }
+      await ctx.runMutation(this.component.blobs.upsert, blob);
+      await options.onUpload?.(blob, { owner, context });
+      succeeded = true;
+      return blob;
+    } finally {
+      await release(succeeded);
+    }
+  }
+
+  /**
    * Reads a blob's properties from Azure and records them in the component.
    * Must be called from an action. Throws if the blob does not exist.
+   *
+   * This trusts the caller: it is for blobs written by `store` or by other
+   * tools. It also settles any pending upload for the key, so the cleanup
+   * will not delete it. To finish a browser upload, use `syncUpload`.
    */
   async syncMetadata(ctx: RunActionCtx, key: string): Promise<BlobMetadata> {
-    const container = this.containerName;
-    const url = await this.signedUrl(key, "r", internalExpiry());
-    const response = await fetch(url, { method: "HEAD" });
-    if (response.status === 404) {
-      await ctx.runMutation(this.component.blobs.remove, { container, key });
+    const blob = await this.readProperties(key);
+    if (!blob) {
+      await ctx.runMutation(this.component.blobs.remove, {
+        container: this.containerName,
+        key,
+      });
       throw new Error(`Blob not found in Azure: ${key}`);
     }
+    await ctx.runMutation(this.component.blobs.upsert, {
+      ...blob,
+      settlePendingUpload: true,
+    });
+    return blob;
+  }
+
+  /** Reads a blob's properties from Azure, or null if it does not exist. */
+  private async readProperties(key: string): Promise<BlobMetadata | null> {
+    const url = await this.signedUrl(key, "r", internalExpiry());
+    const response = await fetch(url, { method: "HEAD" });
+    if (response.status === 404) return null;
     if (!response.ok) throw azureError("read properties of", key, response);
     const lastModified = Date.parse(
       response.headers.get("last-modified") ?? "",
     );
     const contentType = response.headers.get("content-type");
-    const metadata: BlobMetadata = {
+    return {
       key,
-      container,
+      container: this.containerName,
       size: Number(response.headers.get("content-length") ?? 0),
       etag: response.headers.get("etag") ?? "",
       lastModified: Number.isNaN(lastModified) ? Date.now() : lastModified,
       ...(contentType ? { contentType } : {}),
     };
-    await ctx.runMutation(this.component.blobs.upsert, metadata);
-    return metadata;
   }
 
   /** Returns a blob's synced metadata, or null if it has not been synced. */
@@ -296,15 +473,28 @@ export class AzureBlob {
    * an action. Succeeds if the blob is already gone.
    */
   async deleteObject(ctx: RunActionCtx, key: string): Promise<void> {
-    const url = await this.signedUrl(key, "d", internalExpiry());
-    const response = await fetch(url, { method: "DELETE" });
-    if (!response.ok && response.status !== 404) {
-      throw azureError("delete", key, response);
-    }
+    await this.deleteFromAzure(key);
     await ctx.runMutation(this.component.blobs.remove, {
       container: this.containerName,
       key,
+      settlePendingUpload: true,
     });
+  }
+
+  /**
+   * Deletes a blob from Azure, succeeding if it is already gone. With an
+   * `etag`, only deletes that version of the blob.
+   */
+  private async deleteFromAzure(key: string, etag?: string): Promise<void> {
+    const url = await this.signedUrl(key, "d", internalExpiry());
+    const response = await fetch(url, {
+      method: "DELETE",
+      ...(etag ? { headers: { "If-Match": etag } } : {}),
+    });
+    // 412: the blob has changed since `etag`, so that version is gone.
+    if (!response.ok && response.status !== 404 && response.status !== 412) {
+      throw azureError("delete", key, response);
+    }
   }
 
   /**
@@ -313,50 +503,57 @@ export class AzureBlob {
    * ```ts
    * export const { generateUploadUrl, syncMetadata, getMetadata, deleteObject } =
    *   azureBlob.clientApi<DataModel>({
-   *     checkUpload: async (ctx) => { ... },
+   *     maxSize: 5 * 1024 * 1024,
+   *     allowedContentTypes: ["image/*"],
+   *     checkUpload: async (ctx, hints) => { ... },
    *     checkRead: async (ctx, key) => { ... },
    *     checkDelete: async (ctx, key) => { ... },
-   *     onUpload: async (ctx, blob) => { ... },
+   *     onUpload: async (ctx, blob, upload) => { ... },
    *   });
    * ```
    *
    * The component cannot see who the user is, so every check is required.
-   * Each should throw to deny the request.
+   * Each should throw to deny the request. Uploads are bound to the user who
+   * generated the URL (by `tokenIdentifier`), so only they can sync it.
    */
   clientApi<DataModel extends GenericDataModel = GenericDataModel>(
     opts: ClientApiOptions<DataModel>,
   ) {
+    const { maxSize, allowedContentTypes } = opts;
+    assertValidLimits({ maxSize, allowedContentTypes });
     return {
       generateUploadUrl: mutationGeneric({
-        args: {},
-        returns: v.object({ url: v.string(), key: v.string() }),
-        handler: async (ctx: GenericMutationCtx<DataModel>) => {
-          await opts.checkUpload(ctx);
-          return await this.generateUploadUrl();
+        args: uploadHintsValidator.fields,
+        returns: v.object({
+          url: v.string(),
+          key: v.string(),
+          uploadToken: v.string(),
+        }),
+        handler: async (ctx: GenericMutationCtx<DataModel>, hints) => {
+          const fromCheck = (await opts.checkUpload(ctx, hints)) ?? {};
+          const options = { maxSize, allowedContentTypes, ...fromCheck };
+          // Fail before any bytes are sent if the browser's own description
+          // of the file already breaks the limits.
+          const violation = limitViolation(hints, options);
+          if (violation) throw new ConvexError(violation);
+          const identity = await ctx.auth.getUserIdentity();
+          return await this.generateUploadUrl(ctx, {
+            ...options,
+            owner: identity?.tokenIdentifier,
+          });
         },
       }),
       syncMetadata: actionGeneric({
-        args: { key: v.string() },
+        args: { key: v.string(), uploadToken: v.string() },
         returns: v.null(),
         handler: async (ctx: GenericActionCtx<DataModel>, args) => {
-          await opts.checkUpload(ctx);
-          // A key is synced once. Without this, a caller who learned someone
-          // else's key could re-run `onUpload` and have the app link that
-          // blob to them.
-          if (await this.getMetadata(ctx, args.key)) {
-            throw new Error(`Blob already synced: ${args.key}`);
-          }
-          const blob = await this.syncMetadata(ctx, args.key);
-          try {
-            await opts.onUpload?.(ctx, blob);
-          } catch (error) {
-            // Undo the sync so a failed upload can be retried.
-            await ctx.runMutation(this.component.blobs.remove, {
-              container: blob.container,
-              key: blob.key,
-            });
-            throw error;
-          }
+          const identity = await ctx.auth.getUserIdentity();
+          const { onUpload } = opts;
+          await this.syncUpload(ctx, args, {
+            owner: identity?.tokenIdentifier,
+            onUpload:
+              onUpload && ((blob, upload) => onUpload(ctx, blob, upload)),
+          });
           return null;
         },
       }),
@@ -417,6 +614,14 @@ function attachmentDisposition(filename: string): string {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
+/** A random, URL-safe secret. */
+function randomToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
 /** Builds an error that never includes the signed URL. */
 function azureError(verb: string, key: string, response: Response): Error {
   const code = response.headers.get("x-ms-error-code");
@@ -426,29 +631,45 @@ function azureError(verb: string, key: string, response: Response): Error {
   );
 }
 
+/**
+ * What `checkUpload` may return to shape the upload: its key, limits that
+ * override the ones passed to `clientApi`, and context for `onUpload`.
+ */
+export type UploadSettings = Omit<UploadUrlOptions, "owner">;
+
 /** The auth checks and callbacks passed to `clientApi()`. */
 export type ClientApiOptions<
   DataModel extends GenericDataModel = GenericDataModel,
-> = {
+> = UploadLimits & {
   /**
-   * Runs before an upload URL is issued and before an upload is synced.
+   * Runs before an upload URL is issued. `hints` is what the browser says
+   * about the file; it is unverified, but lets you refuse early.
+   *
+   * Return settings to choose the key (e.g. `avatars/${userId}/...`), tighten
+   * the limits, or attach `context` for `onUpload`. Return nothing to use a
+   * random key and the limits passed to `clientApi`.
    */
-  checkUpload: (ctx: CheckCtx<DataModel>) => void | Promise<void>;
+  checkUpload: (
+    ctx: GenericMutationCtx<DataModel>,
+    hints: UploadHints,
+  ) => void | UploadSettings | Promise<void | UploadSettings>;
   /** Runs before a blob's metadata is returned. */
   checkRead: (ctx: CheckCtx<DataModel>, key: string) => void | Promise<void>;
   /** Runs before a blob is deleted. */
   checkDelete: (ctx: CheckCtx<DataModel>, key: string) => void | Promise<void>;
   /**
    * Runs in an action once an upload's metadata is synced, exactly once per
-   * key. Use it to link the key to your own tables, via `ctx.runMutation`.
+   * upload. Use it to link the key to your own tables, via `ctx.runMutation`.
+   * `upload` holds the user the upload was issued to and its `context`.
    *
-   * An upload URL cannot restrict size or type, so validate `blob.size` and
-   * `blob.contentType` here. If this throws, the sync is undone; to reject
-   * an upload, call `deleteObject(ctx, blob.key)` and then throw.
+   * By now the blob is known to meet `maxSize` and `allowedContentTypes`. If
+   * this throws, the sync is undone and can be retried; a blob that is never
+   * synced is deleted after its upload URL expires.
    */
   onUpload?: (
     ctx: GenericActionCtx<DataModel>,
     blob: BlobMetadata,
+    upload: PendingUpload,
   ) => void | Promise<void>;
 };
 
@@ -462,6 +683,10 @@ export type CheckCtx<DataModel extends GenericDataModel = GenericDataModel> =
   Pick<GenericActionCtx<DataModel>, "auth" | "runQuery">;
 
 type RunQueryCtx = Pick<GenericActionCtx<GenericDataModel>, "runQuery">;
+type RunMutationCtx = Pick<
+  GenericActionCtx<GenericDataModel>,
+  "runQuery" | "runMutation"
+>;
 type RunActionCtx = Pick<
   GenericActionCtx<GenericDataModel>,
   "runQuery" | "runMutation" | "runAction"

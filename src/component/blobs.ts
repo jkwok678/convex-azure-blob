@@ -1,8 +1,9 @@
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server.js";
-import type { QueryCtx } from "./_generated/server.js";
 import type { Doc } from "./_generated/dataModel.js";
+import type { MutationCtx } from "./_generated/server.js";
+import { findBlob, settlePendingUpload } from "./lib.js";
 import { blobFields } from "./schema.js";
 
 const blobValidator = v.object(blobFields);
@@ -13,22 +14,29 @@ function toBlob(doc: Doc<"blobs">) {
   return blob;
 }
 
-/** Finds the row for one blob, if it has been synced. */
-async function findBlob(ctx: QueryCtx, container: string, key: string) {
-  return await ctx.db
-    .query("blobs")
-    .withIndex("by_container_and_key", (q) =>
-      q.eq("container", container).eq("key", key),
-    )
-    .unique();
+/**
+ * Whether to also forget the key's pending upload, if any, and cancel the job
+ * that would delete its blob. Set by trusted server code that syncs or deletes
+ * a key directly, rather than through the upload token.
+ */
+const settlePendingUploadArg = v.optional(v.boolean());
+
+/** Settles the key's pending upload if asked, then finds its blob row. */
+async function prepare(
+  ctx: MutationCtx,
+  { container, key }: { container: string; key: string },
+  settle: boolean | undefined,
+) {
+  if (settle) await settlePendingUpload(ctx, container, key);
+  return await findBlob(ctx, container, key);
 }
 
 /** Records a blob's metadata, replacing any existing row for the same key. */
 export const upsert = mutation({
-  args: blobFields,
+  args: { ...blobFields, settlePendingUpload: settlePendingUploadArg },
   returns: v.null(),
-  handler: async (ctx, args) => {
-    const existing = await findBlob(ctx, args.container, args.key);
+  handler: async (ctx, { settlePendingUpload, ...args }) => {
+    const existing = await prepare(ctx, args, settlePendingUpload);
     if (existing) {
       await ctx.db.replace("blobs", existing._id, args);
     } else {
@@ -112,10 +120,14 @@ function prefixEnd(prefix: string): string | null {
 
 /** Removes a blob's metadata. Returns whether a row existed. */
 export const remove = mutation({
-  args: { container: v.string(), key: v.string() },
+  args: {
+    container: v.string(),
+    key: v.string(),
+    settlePendingUpload: settlePendingUploadArg,
+  },
   returns: v.boolean(),
-  handler: async (ctx, args) => {
-    const existing = await findBlob(ctx, args.container, args.key);
+  handler: async (ctx, { settlePendingUpload, ...args }) => {
+    const existing = await prepare(ctx, args, settlePendingUpload);
     if (!existing) return false;
     await ctx.db.delete("blobs", existing._id);
     return true;

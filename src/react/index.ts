@@ -4,6 +4,16 @@ import { useAction, useMutation } from "convex/react";
 import type { FunctionReference } from "convex/server";
 import { useCallback } from "react";
 
+/** What the browser tells `generateUploadUrl` about the file. */
+export type UploadHints = {
+  size?: number;
+  contentType?: string;
+  fileName?: string;
+};
+
+/** What `generateUploadUrl` returns. */
+export type UploadUrl = { url: string; key: string; uploadToken: string };
+
 /**
  * The functions `useUploadFile` needs, as exported from your app by
  * `azureBlob.clientApi()`. Pass the module they live in, e.g. `api.files`.
@@ -12,10 +22,15 @@ export type UploadApi = {
   generateUploadUrl: FunctionReference<
     "mutation",
     "public",
-    Record<string, never>,
-    { url: string; key: string }
+    UploadHints,
+    UploadUrl
   >;
-  syncMetadata: FunctionReference<"action", "public", { key: string }, null>;
+  syncMetadata: FunctionReference<
+    "action",
+    "public",
+    { key: string; uploadToken: string },
+    null
+  >;
 };
 
 /**
@@ -23,16 +38,21 @@ export type UploadApi = {
  * signed URL, `PUT`s the file to it, then syncs the blob's metadata into
  * Convex. Exported for use outside React; in components use `useUploadFile`.
  *
+ * The file's size, type and name are sent to `generateUploadUrl` first, so
+ * the server can refuse it before any bytes are uploaded.
+ *
  * @returns The key of the uploaded blob.
  */
 export async function uploadFile(
   file: Blob,
   functions: {
-    generateUploadUrl: () => Promise<{ url: string; key: string }>;
-    syncMetadata: (args: { key: string }) => Promise<null>;
+    generateUploadUrl: (hints: UploadHints) => Promise<UploadUrl>;
+    syncMetadata: (args: { key: string; uploadToken: string }) => Promise<null>;
   },
 ): Promise<string> {
-  const { url, key } = await functions.generateUploadUrl();
+  const { url, key, uploadToken } = await functions.generateUploadUrl(
+    hintsFor(file),
+  );
   const response = await fetch(url, {
     method: "PUT",
     headers: {
@@ -44,8 +64,18 @@ export async function uploadFile(
   if (!response.ok) {
     throw new Error(`Upload to Azure Blob Storage failed: ${response.status}`);
   }
-  await functions.syncMetadata({ key });
+  await functions.syncMetadata({ key, uploadToken });
   return key;
+}
+
+/** Describes a `File` or `Blob` without assuming `File` exists. */
+function hintsFor(file: Blob): UploadHints {
+  const name = (file as { name?: unknown }).name;
+  return {
+    size: file.size,
+    ...(file.type ? { contentType: file.type } : {}),
+    ...(typeof name === "string" && name ? { fileName: name } : {}),
+  };
 }
 
 /**
@@ -61,11 +91,7 @@ export function useUploadFile(api: UploadApi) {
   const generateUploadUrl = useMutation(api.generateUploadUrl);
   const syncMetadata = useAction(api.syncMetadata);
   return useCallback(
-    (file: Blob) =>
-      uploadFile(file, {
-        generateUploadUrl: () => generateUploadUrl({}),
-        syncMetadata,
-      }),
+    (file: Blob) => uploadFile(file, { generateUploadUrl, syncMetadata }),
     [generateUploadUrl, syncMetadata],
   );
 }
