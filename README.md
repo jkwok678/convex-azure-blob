@@ -442,6 +442,13 @@ npx convex env set AZURE_STORAGE_ENDPOINT http://127.0.0.1:10000/devstoreaccount
 
 <!-- END: Include on https://convex.dev/components -->
 
+## Upgrading from 0.1
+
+0.2.0 changes the signatures of `getUrl`, `generateUploadUrl`, `syncMetadata`
+and the `clientApi()` callbacks, and `deleteObject` in `clientApi()` is now a
+mutation. See [Migrating from 0.1](./CHANGELOG.md#migrating-from-01) in the
+changelog for the steps.
+
 ## Development
 
 ```sh
@@ -459,3 +466,9 @@ it against Azurite.
 pnpm test                  # unit tests
 pnpm run test:integration  # tests against a local Azurite emulator
 ```
+
+## Releasing
+
+Pushing a version tag stages the release on npm through GitHub Actions, and a
+maintainer approves it on npmjs.com with 2FA before it goes live. See
+[PUBLISHING.md](./PUBLISHING.md).
