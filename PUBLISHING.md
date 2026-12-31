@@ -30,75 +30,94 @@ The workflow runs in the `npm` GitHub environment, which GitHub creates on the
 first run. Add required reviewers to it in the repository settings if you want
 to approve each release before it publishes.
 
-## Before every release
+## Releasing a version
 
-Add an entry for the new version to [CHANGELOG.md](./CHANGELOG.md) and commit
-it. The release scripts require a clean working tree.
+`main` only accepts changes through a pull request, so the version bump goes
+through one too, and only the tag is pushed directly.
 
-## Alpha release
+1. Start a branch from an up-to-date `main`, with a clean working tree:
+
+   ```sh
+   git switch main && git pull
+   git switch -c release/next
+   ```
+
+2. Run the checks and bump the version. Pick the bump explicitly:
+
+   ```sh
+   pnpm run release:patch # 0.2.0 -> 0.2.1: fixes only
+   pnpm run release:minor # 0.2.1 -> 0.3.0: new features, or breaking changes before 1.0
+   pnpm run release:major # 0.3.0 -> 1.0.0
+   ```
+
+   This only edits `package.json`: it does not commit, tag or push. Plain
+   `pnpm run release` refuses to guess the bump.
+
+3. Make sure [CHANGELOG.md](./CHANGELOG.md) has an entry for the new version,
+   then commit, open a pull request and merge it once CI passes.
+
+4. Tag the merged commit:
+
+   ```sh
+   pnpm run release:tag
+   ```
+
+   This switches to `main`, pulls it, and pushes a tag for the version in
+   `package.json`. It stops if that tag already exists, for example because the
+   pull request is not merged yet. The tag starts the Release workflow, which
+   stages the version under `latest`.
+
+5. [Approve the staged version](#approving-a-release).
+
+While the version is below 1.0, a breaking change is a minor release. Note it
+under **Breaking changes** in the changelog, with migration steps.
+
+### Alpha releases
+
+Follow the same steps, but bump with:
 
 ```sh
 pnpm run alpha
 ```
 
-This runs every check, bumps the version to the next prerelease (for example
-`0.1.1-alpha.0`), commits and tags it, and pushes the commit and tag. The
-Release workflow then publishes it under the `alpha` tag. Users install it with
-`npm install convex-azure-blob@alpha`.
+This moves to the next prerelease, for example `0.1.1-alpha.0`, which is staged
+under the `alpha` tag. Users install it with `pnpm add convex-azure-blob@alpha`.
 
 To release an alpha of a specific version, set it explicitly instead:
 
 ```sh
 pnpm run release:check
-pnpm version 0.2.0-alpha.0
-git push --follow-tags
+pnpm version 0.2.0-alpha.0 --no-git-tag-version
 ```
 
 The npm dist-tag comes from the prerelease name, so `0.2.0-beta.1` publishes
 under `beta`.
-
-## Release
-
-Pick the bump explicitly:
-
-```sh
-pnpm run release:patch # 0.2.0 -> 0.2.1: fixes only
-pnpm run release:minor # 0.2.1 -> 0.3.0: new features, or breaking changes before 1.0
-pnpm run release:major # 0.3.0 -> 1.0.0
-```
-
-Each runs every check, bumps the version, commits and tags it, and pushes the
-commit and tag. The Release workflow then publishes it under `latest`. Plain
-`pnpm run release` refuses to guess the bump.
-
-While the version is below 1.0, a breaking change is a minor release. Note it
-under **Breaking changes** in the changelog, with migration steps.
 
 ## What the Release workflow does
 
 1. Checks that the tag matches the version in `package.json`.
 2. Runs `pnpm run release:check` against an anonymous local Convex deployment.
 3. Runs `npm stage publish --provenance` with the dist-tag worked out from the
-   version (npm 11.15.0 or later; pnpm cannot stage).
+   version (npm 11.15.0 or later).
 
 ## Approving a release
 
 The workflow only stages the version. To publish it, open the package on
-npmjs.com, go to **Staged Packages**, and click **Approve**, or from a terminal
-signed in to npm:
+npmjs.com, go to **Staged Packages**, and click **Approve**, or use a terminal:
 
 ```sh
-npm stage list convex-azure-blob
-npm stage approve <stage-id>   # asks for your 2FA code
+pnpm login
+pnpm stage list convex-azure-blob
+pnpm stage approve <stage-id>   # asks for your 2FA code
 ```
 
 The dist-tag (`latest`, `alpha`, ...) moves only when you approve. To discard a
-staged version instead, run `npm stage reject <stage-id>`; a version number that
-was staged cannot be reused, so bump it before tagging again.
+staged version instead, run `pnpm stage reject <stage-id>`; a version number
+that was staged cannot be reused, so bump it before tagging again.
 
 If the workflow fails before staging, fix the problem, delete the tag
-(`git push --delete origin v<version>` and `git tag -d v<version>`), and tag
-again.
+(`git push --delete origin v<version>` and `git tag -d v<version>`), and run
+`pnpm run release:tag` again.
 
 ## Trying a build before publishing
 
