@@ -247,15 +247,6 @@ describe("generateBlobSasToken with a user delegation key", () => {
     ).rejects.toThrow("outlive its signing key");
   });
 
-  test("refuses to sign a URL that starts before the key", async () => {
-    await expect(
-      generateBlobSasToken({
-        ...options,
-        startsOn: new Date("2029-12-31T23:59:59Z"),
-      }),
-    ).rejects.toThrow("valid before its signing key");
-  });
-
   test("rejects an incomplete or malformed key", async () => {
     const signWith = (change: Partial<UserDelegationKey>) =>
       generateBlobSasToken({

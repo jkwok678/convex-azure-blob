@@ -153,7 +153,7 @@ export async function generateBlobSasToken(
   const start =
     options.startsOn === undefined ? "" : formatTime(options.startsOn);
   const expiry = formatTime(options.expiresOn);
-  const signer = signerFor(options, start, expiry);
+  const signer = signerFor(options, expiry);
   // Plain HTTP is only allowed when the endpoint itself is plain HTTP, which
   // in practice means a local emulator.
   const protocol = options.endpoint?.startsWith("http://")
@@ -217,11 +217,7 @@ type Signer = {
 };
 
 /** Works out what the two kinds of SAS do differently. */
-function signerFor(
-  credential: SasCredential,
-  start: string,
-  expiry: string,
-): Signer {
+function signerFor(credential: SasCredential, expiry: string): Signer {
   const { userDelegationKey: key } = credential;
   if (!key) {
     if (!credential.accountKey) throw new Error("accountKey is required");
@@ -243,12 +239,6 @@ function signerFor(
     throw new Error(
       `The URL would outlive its signing key: it expires at ${expiry}, ` +
         `but the user delegation key expires at ${key.signedExpiry}`,
-    );
-  }
-  if (start && !(Date.parse(start) >= Date.parse(key.signedStart))) {
-    throw new Error(
-      `The URL would be valid before its signing key: it starts at ${start}, ` +
-        `but the user delegation key starts at ${key.signedStart}`,
     );
   }
   return {
