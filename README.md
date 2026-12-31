@@ -526,10 +526,11 @@ request one, so `refreshCredentials` caches it in the component for them.
 Actions also get a key themselves if it is missing or expired. This has a few
 consequences:
 
-- **URLs cannot outlive the key.** `getUrl` accepts an `expiresIn` of up to
-  about 3 days, and throws if the URL would last too long.
-- **Read URLs change after each refresh**, so browsers download cached files
-  again about once a day.
+- **URLs cannot outlive the key.** Keep `getUrl`'s `expiresIn` to 2 days or
+  less. A URL can last twice its `expiresIn`, so this still works after two
+  missed refreshes. `getUrl` throws if the URL would last too long.
+- **Each refresh changes your read URLs.** Queries that call `getUrl` re-run,
+  and browsers download cached files again. Once a day is enough.
 - **The cached key is a secret.** It is stored in the component's
   `delegationKeys` table, so anyone who can view your deployment's data can sign
   URLs with it until it expires. It grants no more than the app registration's

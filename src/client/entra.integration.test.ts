@@ -112,6 +112,14 @@ describe("Entra ID against Azurite", () => {
     expect(await read.text()).toBe("stored");
   });
 
+  test("rejects a URL whose signed key fields were changed", async () => {
+    const t = createTest();
+    const key = await t.action(api.files.store, { text: "stored" });
+    const url = new URL(await t.query(api.files.getUrl, { key }));
+    url.searchParams.set("skoid", "44444444-4444-4444-4444-444444444444");
+    expect((await fetch(url)).status).toBe(403);
+  });
+
   test("a wrong client secret is reported", async () => {
     await expect(
       createTest().action(api.files.refreshWithWrongSecret, {}),

@@ -14,7 +14,8 @@ pnpm run dev:frontend   # Vite app, in another terminal
 Set the environment variables described in the
 [main README](../README.md#prerequisites), for either an account key or
 Microsoft Entra ID. [convex/crons.ts](./convex/crons.ts) refreshes the Entra ID
-signing key, and does nothing with an account key.
+signing key, and does nothing with an account key. It logs an error if it runs
+before the variables are set.
 
 ## Running against Azurite
 

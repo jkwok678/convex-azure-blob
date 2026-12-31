@@ -161,11 +161,17 @@ async function setupEntra(onStop) {
         answer.pipe(response);
       },
     );
-    upstream.on("error", () => response.writeHead(502).end());
+    upstream.on("error", () => {
+      if (!response.headersSent) response.writeHead(502);
+      response.end();
+    });
     upstream.end(body);
   });
   await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-  onStop(() => proxy.close());
+  onStop(() => {
+    proxy.close();
+    proxy.closeAllConnections();
+  });
 
   const authorityHost = `http://127.0.0.1:${proxy.address().port}`;
   const endpoint = `${authorityHost}/${ACCOUNT}`;
