@@ -31,12 +31,13 @@ describe("delegationKeys", () => {
     expect(rows).toHaveLength(2);
   });
 
-  test("a refresh that finishes late does not replace a later key", async () => {
+  // The key before it may have been revoked, whatever its expiry says.
+  test("always replaces the key, even with one that expires sooner", async () => {
     const t = initConvexTest();
     await t.mutation(api.delegationKeys.save, { identity: "a", key: key(5) });
     await t.mutation(api.delegationKeys.save, { identity: "a", key: key(4) });
     expect(await t.query(api.delegationKeys.load, { identity: "a" })).toEqual(
-      key(5),
+      key(4),
     );
   });
 });

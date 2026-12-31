@@ -103,6 +103,16 @@ const { api, createTest } = app.defineModules({
         return reads;
       },
     }),
+    getUrlsInAction: app.action({
+      args: {},
+      handler: async (ctx) => {
+        const client = azureBlob();
+        const sign = () =>
+          Promise.all(["a", "b", "c"].map((key) => client.getUrl(ctx, key)));
+        const first = await Promise.allSettled([sign()]);
+        return first[0].status === "fulfilled" ? "signed" : await sign();
+      },
+    }),
     getUrlInAction: app.action({
       args: { expiresIn },
       handler: async (ctx, args) => await azureBlob().getUrl(ctx, "a", args),
@@ -172,6 +182,9 @@ describe("refreshCredentials", () => {
     );
     expect(request.headers.get("authorization")).toBe("Bearer token-1");
     expect(request.headers.get("x-ms-version")).toBe("2022-11-02");
+    expect(request.headers.get("x-ms-date")).toBe(
+      "Thu, 12 Nov 2026 10:00:00 GMT",
+    );
     expect(request.body).toContain(
       "<Start>2026-11-12T09:45:00Z</Start><Expiry>2026-11-19T09:45:00Z</Expiry>",
     );
@@ -325,11 +338,48 @@ describe("signing with a cached key", () => {
     await t.mutation(api.files.generateUploadUrl, {});
   });
 
-  test("explains that URLs cannot last more than 7 days", async () => {
+  test("two-day read URLs survive two missed refreshes", async () => {
+    const t = createTest();
+    // Just after a multiple of two days, when the rounded expiry is furthest.
+    const start = Math.ceil(NOW / (2 * DAY)) * 2 * DAY;
+    vi.setSystemTime(start - 2.9 * DAY);
+    await t.action(api.files.refresh, {});
+    vi.setSystemTime(start);
+    await t.query(api.files.getUrl, { expiresIn: (2 * DAY) / 1000 });
+  });
+
+  test("an action signing many URLs at once requests one key", async () => {
+    await createTest().action(api.files.getUrlsInAction, {});
+    expect(keyRequests()).toHaveLength(1);
+  });
+
+  test("an action can try again after a failed key request", async () => {
+    respondToKeyRequest = (start, expiry) => {
+      respondToKeyRequest = keyResponse;
+      return new Response(`${start}${expiry}`, { status: 503 });
+    };
+    expect(
+      await createTest().action(api.files.getUrlsInAction, {}),
+    ).toHaveLength(3);
+    expect(keyRequests()).toHaveLength(2);
+  });
+
+  // A new key lasts 15 minutes less than Azure's limit of 7 days.
+  test.each([
+    { name: "8 days", now: NOW, expiresIn: (8 * DAY) / 1000 },
+    {
+      name: "a moment longer than a new key",
+      // `getUrl` rounds the expiry up to a multiple of `expiresIn`, so start
+      // just after one to be left with almost twice that.
+      now: Math.ceil(NOW / (3.495 * DAY)) * 3.495 * DAY,
+      expiresIn: (3.495 * DAY) / 1000,
+    },
+  ])("refuses URLs that last $name", async ({ now, expiresIn }) => {
+    vi.setSystemTime(now);
     const t = createTest();
     await t.action(api.files.refresh, {});
-    const tooLong = { expiresIn: (8 * DAY) / 1000 };
-    const message = "Azure limits URLs signed with Entra ID to 7 days";
+    const tooLong = { expiresIn };
+    const message = "Entra ID signing keys last just under 7 days";
     await expect(t.query(api.files.getUrl, tooLong)).rejects.toThrow(message);
     await expect(t.action(api.files.getUrlInAction, tooLong)).rejects.toThrow(
       message,
