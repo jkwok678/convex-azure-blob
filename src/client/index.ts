@@ -1,5 +1,11 @@
-import { actionGeneric, mutationGeneric, queryGeneric } from "convex/server";
+import {
+  actionGeneric,
+  createFunctionHandle,
+  mutationGeneric,
+  queryGeneric,
+} from "convex/server";
 import type {
+  FunctionReference,
   GenericActionCtx,
   GenericDataModel,
   GenericMutationCtx,
@@ -10,7 +16,11 @@ import type {
 import { ConvexError, v } from "convex/values";
 import type { Infer } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
-import { blobFields, uploadContextValidator } from "../component/schema.js";
+import {
+  blobFields,
+  completedUploadFields,
+  uploadContextValidator,
+} from "../component/schema.js";
 import { blobPath, generateBlobSasUrl } from "../shared/sas.js";
 import type { BlobSasPermission, SasResponseHeaders } from "../shared/sas.js";
 import { assertValidLimits, limitViolation } from "./limits.js";
@@ -123,6 +133,32 @@ export type PendingUpload = {
   /** The `context` passed when the upload URL was generated. */
   context?: UploadContext;
 };
+
+/**
+ * The arguments of an `onComplete` mutation. Use its fields as the mutation's
+ * `args`:
+ *
+ * ```ts
+ * export const saveFile = internalMutation({
+ *   args: completedUploadValidator.fields,
+ *   handler: async (ctx, { blob, owner, context }) => { ... },
+ * });
+ * ```
+ */
+export const completedUploadValidator = v.object(completedUploadFields);
+export type CompletedUpload = Infer<typeof completedUploadValidator>;
+
+/**
+ * A reference to an internal mutation to run when an upload completes, e.g.
+ * `internal.files.saveFile`. Internal, because a public one could be called by
+ * anyone with a made-up upload.
+ */
+export type OnUploadComplete = FunctionReference<
+  "mutation",
+  "internal",
+  CompletedUpload,
+  unknown
+>;
 
 /** A queued delete that gave up, as listed by `listFailedDeletes`. */
 export type FailedDelete = {
@@ -326,13 +362,19 @@ export class AzureBlob {
   /**
    * Finishes an upload made with a URL from `generateUploadUrl`: reads the
    * blob's properties from Azure, checks them against the upload's limits,
-   * records them, and runs `onUpload`. Must be called from an action.
+   * records them, and runs `onUpload` then `onComplete`. Must be called from an
+   * action.
    *
    * Each upload syncs once. The sync fails if `uploadToken` is wrong, if
    * `owner` differs from the one the URL was issued to, or if another sync of
    * the same upload is running. If the blob breaks the limits it is deleted.
-   * If `onUpload` throws, the sync is undone and can be retried until the
-   * cleanup deletes the blob.
+   * If `onUpload` or `onComplete` throws, the sync is undone and can be
+   * retried until the cleanup deletes the blob.
+   *
+   * Link the blob to your own tables in `onComplete`, not `onUpload`. It
+   * commits together with the end of the sync, whereas an action that dies
+   * just after `onUpload` leaves the upload unsynced: a retry runs `onUpload`
+   * again, and without one the cleanup deletes the blob.
    */
   async syncUpload(
     ctx: RunActionCtx,
@@ -343,9 +385,11 @@ export class AzureBlob {
         blob: BlobMetadata,
         upload: PendingUpload,
       ) => void | Promise<void>;
+      onComplete?: OnUploadComplete;
     } = {},
   ): Promise<BlobMetadata> {
     const { key } = args;
+    const { onUpload, onComplete } = options;
     const { id, claimedAt, owner, context, ...limits } = await ctx.runMutation(
       this.component.uploads.claim,
       {
@@ -381,8 +425,20 @@ export class AzureBlob {
         }
         throw new ConvexError(violation);
       }
-      await ctx.runMutation(this.component.blobs.upsert, blob);
-      await options.onUpload?.(blob, { owner, context });
+      // `complete` records the metadata itself, so this is only for `onUpload`
+      // to read, or for `release` to keep.
+      if (onUpload || !onComplete) {
+        await ctx.runMutation(this.component.blobs.upsert, blob);
+      }
+      await onUpload?.(blob, { owner, context });
+      if (onComplete) {
+        await ctx.runMutation(this.component.uploads.complete, {
+          id,
+          claimedAt,
+          blob,
+          onComplete: await createFunctionHandle(onComplete),
+        });
+      }
       succeeded = true;
       return blob;
     } finally {
@@ -565,7 +621,7 @@ export class AzureBlob {
    *     checkUpload: async (ctx, hints) => { ... },
    *     checkRead: async (ctx, key) => { ... },
    *     checkDelete: async (ctx, key) => { ... },
-   *     onUpload: async (ctx, blob, upload) => { ... },
+   *     onComplete: internal.files.saveFile,
    *   });
    * ```
    *
@@ -619,11 +675,12 @@ export class AzureBlob {
         returns: v.null(),
         handler: async (ctx: GenericActionCtx<DataModel>, args) => {
           const identity = await ctx.auth.getUserIdentity();
-          const { onUpload } = opts;
+          const { onUpload, onComplete } = opts;
           await this.syncUpload(ctx, args, {
             owner: identity?.tokenIdentifier,
             onUpload:
               onUpload && ((blob, upload) => onUpload(ctx, blob, upload)),
+            onComplete,
           });
           return null;
         },
@@ -732,19 +789,32 @@ export type ClientApiOptions<
    */
   checkDelete: (ctx: GenericMutationCtx<DataModel>, key: string) => unknown;
   /**
-   * Runs in an action once an upload's metadata is synced, exactly once per
-   * upload. Use it to link the key to your own tables, via `ctx.runMutation`.
-   * `upload` holds the user the upload was issued to and its `context`.
+   * Runs in an action before the upload completes, for work a mutation cannot
+   * do, such as calling another service about the blob. `upload` holds the
+   * user the upload was issued to and its `context`.
    *
    * By now the blob is known to meet `maxSize` and `allowedContentTypes`. If
    * this throws, the sync is undone and can be retried; a blob that is never
    * synced is deleted after its upload URL expires.
+   *
+   * Never runs twice at once, but can run again if the action dies before the
+   * sync ends. Use `onComplete` to link the blob to your own tables.
    */
   onUpload?: (
     ctx: GenericActionCtx<DataModel>,
     blob: BlobMetadata,
     upload: PendingUpload,
   ) => void | Promise<void>;
+  /**
+   * An internal mutation that links the blob to your own tables. It runs in
+   * the transaction that completes the upload, so it takes effect exactly once
+   * per upload, and a blob it has linked is never cleaned up. If it throws,
+   * the sync is undone and can be retried.
+   *
+   * It takes `completedUploadValidator.fields`. It is called by the component,
+   * where `ctx.auth` has no user, so use the `owner` it is passed.
+   */
+  onComplete?: OnUploadComplete;
 };
 
 // Convenient types for `ctx` args, that only include the bare minimum.

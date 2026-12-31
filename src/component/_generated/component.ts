@@ -135,6 +135,25 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         Name
       >;
+      complete: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          blob: {
+            container: string;
+            contentType?: string;
+            etag: string;
+            key: string;
+            lastModified: number;
+            size: number;
+          };
+          claimedAt: number;
+          id: string;
+          onComplete: string;
+        },
+        null,
+        Name
+      >;
       create: FunctionReference<
         "mutation",
         "internal",

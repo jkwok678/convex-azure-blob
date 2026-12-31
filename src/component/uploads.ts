@@ -1,4 +1,6 @@
+import type { FunctionHandle } from "convex/server";
 import { ConvexError, v } from "convex/values";
+import type { ObjectType } from "convex/values";
 import { internal } from "./_generated/api.js";
 import {
   internalAction,
@@ -11,10 +13,16 @@ import {
   findBlob,
   findPendingDelete,
   findPendingUpload,
+  recordBlob,
   retryDelay,
 } from "./lib.js";
 import type { AzureOutcome } from "./lib.js";
-import { uploadContextValidator, uploadLimitFields } from "./schema.js";
+import {
+  blobFields,
+  completedUploadFields,
+  uploadContextValidator,
+  uploadLimitFields,
+} from "./schema.js";
 
 /**
  * How long a sync may hold an upload before another sync, or the cleanup job,
@@ -136,6 +144,49 @@ export const claim = mutation({
       allowedContentTypes: pending.allowedContentTypes,
       context: pending.context,
     };
+  },
+});
+
+/**
+ * Finishes a sync started by `claim` in one transaction: records the blob's
+ * metadata, forgets the pending upload and runs the app's `onComplete`. Either
+ * all of it commits or none does, so the app can never have linked a blob that
+ * the cleanup job still means to delete.
+ */
+export const complete = mutation({
+  args: {
+    id: v.id("pendingUploads"),
+    /** From `claim`. */
+    claimedAt: v.number(),
+    blob: v.object(blobFields),
+    /** A handle to the app's mutation, which takes `completedUploadFields`. */
+    onComplete: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, { id, claimedAt, blob, onComplete }) => {
+    const pending = await ctx.db.get("pendingUploads", id);
+    // Unlike `release`, this must not pass quietly: the caller would believe
+    // that `onComplete` ran.
+    if (pending?.status !== "syncing" || pending.syncStartedAt !== claimedAt) {
+      throw new ConvexError(
+        `Upload was deleted or taken over while syncing: ${blob.key}`,
+      );
+    }
+    await recordBlob(ctx, blob);
+    await deleteWithJob(
+      ctx,
+      "pendingUploads",
+      pending._id,
+      pending.cleanupJobId,
+    );
+    await ctx.runMutation(
+      onComplete as FunctionHandle<
+        "mutation",
+        ObjectType<typeof completedUploadFields>
+      >,
+      { blob, owner: pending.owner, context: pending.context },
+    );
+    return null;
   },
 });
 

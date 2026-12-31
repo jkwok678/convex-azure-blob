@@ -105,11 +105,16 @@ request.
 
 ```ts
 // convex/files.ts
-import { AzureBlob } from "convex-azure-blob";
+import { AzureBlob, completedUploadValidator } from "convex-azure-blob";
+import type { OnUploadComplete } from "convex-azure-blob";
 import { components, internal } from "./_generated/api";
 import type { DataModel } from "./_generated/dataModel";
+import { internalMutation } from "./_generated/server";
 
 export const azureBlob = new AzureBlob(components.azureBlob);
+
+// TypeScript needs this annotation, because `internal` includes this file.
+const onComplete: OnUploadComplete = internal.files.saveFile;
 
 export const { generateUploadUrl, syncMetadata, getMetadata, deleteObject } =
   azureBlob.clientApi<DataModel>({
@@ -125,11 +130,16 @@ export const { generateUploadUrl, syncMetadata, getMetadata, deleteObject } =
     checkDelete: async (ctx, key) => {
       // Runs in the delete mutation. Throw unless this user may delete `key`.
     },
-    onUpload: async (ctx, blob, upload) => {
-      // Runs in an action, once per upload, after the limits are checked.
-      await ctx.runMutation(internal.files.saveFile, { key: blob.key });
-    },
+    onComplete,
   });
+
+// Runs once per upload, after the limits are checked.
+export const saveFile = internalMutation({
+  args: completedUploadValidator.fields,
+  handler: async (ctx, { blob, owner }) => {
+    await ctx.db.insert("files", { key: blob.key, owner });
+  },
+});
 ```
 
 Then upload from React:
@@ -153,7 +163,7 @@ function Uploader() {
 
 `useUploadFile` sends the file's size, type and name to `generateUploadUrl`,
 `PUT`s the file to the signed URL it gets back, then calls `syncMetadata`, which
-records the blob's metadata and runs your `onUpload`.
+records the blob's metadata and runs your `onComplete`.
 
 To show progress or let the user cancel, pass options:
 
@@ -175,17 +185,31 @@ only browser API that reports upload progress. Outside React, `uploadFile` from
   the URL, and records the signed-in user (their `tokenIdentifier`). Only a
   `syncMetadata` call with that token, from that user, can finish the upload.
 - **Synced once.** A sync claims the upload atomically, so concurrent or
-  repeated syncs fail and `onUpload` runs exactly once per upload.
-- **Retryable.** If `onUpload` throws, the sync is undone and can be retried.
+  repeated syncs fail and `onComplete` takes effect exactly once per upload.
+- **Retryable.** If `onComplete` throws, the sync is undone and can be retried.
 - **Cleaned up.** If an upload is never synced, its blob is deleted from Azure
   five minutes after the upload URL expires (`uploadCleanupDelay`). A blob that
   already existed under the same key is never touched.
+
+### Linking uploads to your data
+
+`onComplete` is an internal mutation that receives the `blob`, the `owner` the
+upload was issued to, and its `context`. It runs in the same transaction that
+completes the upload, so your rows and the component always agree: a blob you
+have linked is never cleaned up. The component calls it, so `ctx.auth` has no
+user there; use `owner` instead.
+
+For work a mutation cannot do, such as sending the file to another service, pass
+`onUpload: async (ctx, blob, upload) => { ... }`. It runs in the sync action,
+before `onComplete`, and throwing from it refuses the upload. If the action dies
+partway, a retry runs `onUpload` again, or the unsynced blob is cleaned up, so
+do not link blobs to your data there.
 
 ### Validating uploads
 
 `maxSize` and `allowedContentTypes` are checked twice: against the browser's
 description of the file before the URL is issued, so honest clients fail fast,
-and against the size and type Azure stored before `onUpload` runs. A blob that
+and against the size and type Azure stored before `onComplete` runs. A blob that
 breaks them is deleted and the sync fails. Content types match ignoring case and
 parameters, and `image/*` matches any image type. Bear in mind the content type
 is whatever the uploader sent.
@@ -196,7 +220,7 @@ are unverified but let you refuse early.
 ### Choosing keys, limits and context per upload
 
 `checkUpload` can return settings for the upload: its key, tighter limits, and
-`context` that is handed back to `onUpload`.
+`context` that is handed back to `onComplete`.
 
 ```ts
 checkUpload: async (ctx, hints) => {
@@ -208,12 +232,15 @@ checkUpload: async (ctx, hints) => {
     context: { userId: user._id },
   };
 },
-onUpload: async (ctx, blob, { context }) => {
-  await ctx.runMutation(internal.users.setAvatar, {
-    userId: context!.userId,
-    key: blob.key,
-  });
-},
+```
+
+```ts
+export const saveFile = internalMutation({
+  args: completedUploadValidator.fields,
+  handler: async (ctx, { blob, context }) => {
+    await ctx.db.patch("users", context!.userId, { avatarKey: blob.key });
+  },
+});
 ```
 
 Keys default to a random UUID. An upload URL can create its blob but not
@@ -225,7 +252,10 @@ until its blob is deleted.
 `clientApi` is built from public methods you can call yourself:
 
 ```ts
-import { uploadHintsValidator } from "convex-azure-blob";
+import {
+  completedUploadValidator,
+  uploadHintsValidator,
+} from "convex-azure-blob";
 
 // convex/avatars.ts
 export const generateAvatarUploadUrl = mutation({
@@ -237,6 +267,7 @@ export const generateAvatarUploadUrl = mutation({
       key: `avatars/${userId}/${crypto.randomUUID()}`,
       maxSize: 1024 * 1024,
       owner: userId,
+      context: { userId },
     });
   },
 });
@@ -244,29 +275,21 @@ export const generateAvatarUploadUrl = mutation({
 export const syncAvatar = action({
   args: { key: v.string(), uploadToken: v.string() },
   handler: async (ctx, args) => {
-    const userId = await getUserId(ctx);
     await azureBlob.syncUpload(ctx, args, {
-      owner: userId,
-      onUpload: async (blob) => {
-        await ctx.runMutation(internal.avatars.setAvatar, {
-          userId,
-          key: blob.key,
-        });
-      },
+      owner: await getUserId(ctx),
+      onComplete: internal.avatars.setAvatar,
     });
   },
 });
 
 // Points the user at the new avatar and deletes the one it replaces.
 export const setAvatar = internalMutation({
-  args: { userId: v.id("users"), key: v.string() },
-  handler: async (ctx, { userId, key }) => {
-    const user = await ctx.db.get("users", userId);
+  args: completedUploadValidator.fields,
+  handler: async (ctx, { blob, context }) => {
+    const user = await ctx.db.get("users", context!.userId as Id<"users">);
     if (!user) throw new Error("User not found");
-    await ctx.db.patch("users", userId, { avatarKey: key });
-    if (user.avatarKey && user.avatarKey !== key) {
-      await azureBlob.deleteObject(ctx, user.avatarKey);
-    }
+    await ctx.db.patch("users", user._id, { avatarKey: blob.key });
+    if (user.avatarKey) await azureBlob.deleteObject(ctx, user.avatarKey);
   },
 });
 ```
