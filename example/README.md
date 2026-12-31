@@ -11,6 +11,11 @@ pnpm run dev            # Convex backend
 pnpm run dev:frontend   # Vite app, in another terminal
 ```
 
+Set the environment variables described in the
+[main README](../README.md#prerequisites), for either an account key or
+Microsoft Entra ID. [convex/crons.ts](./convex/crons.ts) refreshes the Entra ID
+signing key, and does nothing with an account key.
+
 ## Running against Azurite
 
 You can try the example without an Azure account by using the

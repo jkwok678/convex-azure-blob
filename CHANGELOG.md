@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.3.0
+
+This release adds Microsoft Entra ID as an alternative to the account key, and a
+way to link uploads to your data that survives crashes. It has no breaking
+changes.
+
+### Added
+
+- **Microsoft Entra ID.** Pass `tenantId`, `clientId` and `clientSecret` (or set
+  `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`) instead of an
+  account key, and call `refreshCredentials(ctx)` from a daily cron. If the
+  environment has both, the account key is used. `authorityHost`
+  (`AZURE_AUTHORITY_HOST`) covers sovereign clouds. See
+  [Signing in with Entra ID](./README.md#signing-in-with-entra-id).
+- **`onComplete`** for `clientApi` and `syncUpload`: an internal mutation that
+  runs in the transaction that completes an upload. `completedUploadValidator`
+  gives its `args`, and `OnUploadComplete` types the reference to it.
+
+### Fixed
+
+- An action that died between `onUpload` and the end of the sync left the upload
+  pending, so a retry ran `onUpload` again, or the cleanup deleted a blob the
+  app had already linked. `onUpload` cannot rule this out, so its documentation
+  no longer promises it runs exactly once. Use `onComplete` to link blobs.
+- The README's avatar example failed on a user's second upload.
+
+### Upgrading from 0.2
+
+Nothing has to change. If `onUpload` writes to your tables, move that write to
+`onComplete`:
+
+```ts
+// Before
+onUpload: async (ctx, blob, { owner }) => {
+  await ctx.runMutation(internal.files.saveFile, { key: blob.key, owner });
+},
+
+// After: the annotation avoids a circular type.
+const onComplete: OnUploadComplete = internal.files.saveFile;
+
+export const saveFile = internalMutation({
+  args: completedUploadValidator.fields,
+  handler: async (ctx, { blob, owner }) => {
+    await ctx.db.insert("files", { key: blob.key, owner });
+  },
+});
+```
+
+`ctx.auth` has no user in `onComplete`, so use `owner`.
+
 ## 0.2.0
 
 This release settles the API ahead of Entra ID support, makes uploads
