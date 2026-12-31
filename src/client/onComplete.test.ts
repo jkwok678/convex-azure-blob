@@ -105,6 +105,30 @@ const { api, createTest } = app.defineModules({
         return null;
       },
     }),
+    /** Links the new blob and deletes the ones it replaces. */
+    replaceFile: app.internalMutation({
+      args: completedUploadValidator.fields,
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        for (const old of await ctx.db.query("files").collect()) {
+          await ctx.db.delete(old._id);
+          await azureBlob.deleteObject(ctx, old.blob.key);
+        }
+        await ctx.db.insert("files", args);
+        return null;
+      },
+    }),
+    syncReplacing: app.action({
+      args: syncArgs,
+      handler: async (ctx, args) => {
+        await azureBlob.syncUpload(ctx, args, {
+          owner: (await ctx.auth.getUserIdentity())?.tokenIdentifier,
+          onComplete: makeFunctionReference<"mutation">(
+            "files:replaceFile",
+          ) as unknown as OnUploadComplete,
+        });
+      },
+    }),
     /** A sync whose action can die, as `crash` says. */
     mortalSync: app.action({
       args: syncArgs,
@@ -214,6 +238,17 @@ describe("onComplete", () => {
     failOnComplete = false;
     await t.action(api.files.syncMetadata, args);
     await expectConsistent(t, args.key, true);
+  });
+
+  test("can delete the blob that the new one replaces", async () => {
+    const t = asUser();
+    const first = await upload(t);
+    await t.action(api.files.syncReplacing, first);
+    const second = await upload(t);
+    await t.action(api.files.syncReplacing, second);
+    await runCleanups(t);
+    expect([...azure.keys()]).toEqual([`/c1/${second.key}`]);
+    await expectConsistent(t, second.key, true);
   });
 
   test("runs after onUpload, which can read the metadata", async () => {
