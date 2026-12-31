@@ -21,7 +21,9 @@ pnpm run test:integration
 
 `pnpm run test:integration` starts a local
 [Azurite](https://github.com/Azure/Azurite) emulator and runs the client against
-it, to check that Azure accepts the URLs the component signs.
+it, to check that Azure accepts the URLs the component signs. A second emulator
+does the same for Entra ID, with a fake sign-in endpoint. It needs `openssl` on
+your `PATH` to create a temporary certificate.
 
 `pnpm run fallow` runs [fallow](https://fallow.tools), which checks for unused
 code and dependencies, import cycles, duplicated code and overly complex
