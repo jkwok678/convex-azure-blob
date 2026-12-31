@@ -38,7 +38,8 @@ Found a bug? Feature request?
 1. Create a
    [storage account](https://learn.microsoft.com/azure/storage/common/storage-account-create)
    and a container in it. Leave the container's public access level as
-   **Private**: this component always signs its URLs.
+   **Private**: this component signs its URLs unless you opt in to
+   [public ones](#public-containers-and-cdns).
 2. Copy the account name and one of its
    [access keys](https://learn.microsoft.com/azure/storage/common/storage-account-keys-manage).
 3. Add a CORS rule for the Blob service so browsers can upload. In the Azure
@@ -232,7 +233,8 @@ export const generateAvatarUploadUrl = mutation({
   handler: async (ctx, hints) => {
     const userId = await getUserId(ctx);
     return await azureBlob.generateUploadUrl(ctx, {
-      key: `avatars/${userId}`,
+      // Unique per upload: a key that already has a blob is refused.
+      key: `avatars/${userId}/${crypto.randomUUID()}`,
       maxSize: 1024 * 1024,
       owner: userId,
     });
@@ -242,12 +244,29 @@ export const generateAvatarUploadUrl = mutation({
 export const syncAvatar = action({
   args: { key: v.string(), uploadToken: v.string() },
   handler: async (ctx, args) => {
+    const userId = await getUserId(ctx);
     await azureBlob.syncUpload(ctx, args, {
-      owner: await getUserId(ctx),
+      owner: userId,
       onUpload: async (blob) => {
-        /* ... */
+        await ctx.runMutation(internal.avatars.setAvatar, {
+          userId,
+          key: blob.key,
+        });
       },
     });
+  },
+});
+
+// Points the user at the new avatar and deletes the one it replaces.
+export const setAvatar = internalMutation({
+  args: { userId: v.id("users"), key: v.string() },
+  handler: async (ctx, { userId, key }) => {
+    const user = await ctx.db.get("users", userId);
+    if (!user) throw new Error("User not found");
+    await ctx.db.patch("users", userId, { avatarKey: key });
+    if (user.avatarKey && user.avatarKey !== key) {
+      await azureBlob.deleteObject(ctx, user.avatarKey);
+    }
   },
 });
 ```
@@ -286,6 +305,12 @@ export const listFiles = query({
 
 URLs last one hour by default; pass `{ expiresIn: seconds }` to change that.
 
+The expiry is rounded up to a multiple of `expiresIn`, so the same URL is
+returned until the window rolls over. That keeps URLs stable when a query
+re-runs, which lets browsers cache the file. It also means a URL is valid for
+between one and two times `expiresIn`, and that a page left open for longer
+holds an expired URL until its query next re-runs.
+
 A read URL can also tell Azure which headers to send with the file:
 
 ```ts
@@ -319,12 +344,6 @@ await azureBlob.getUrl(ctx, "a/b.png"); // https://cdn.example.com/images/a/b.pn
 The other `getUrl` options need a signature, so they throw when `publicBaseUrl`
 is set. For a private container behind a custom domain, set `endpoint` instead:
 URLs are still signed but point at your domain.
-
-The expiry is rounded up to a multiple of `expiresIn`, so the same URL is
-returned until the window rolls over. That keeps URLs stable when a query
-re-runs, which lets browsers cache the file. It also means a URL is valid for
-between one and two times `expiresIn`, and that a page left open for longer
-holds an expired URL until its query next re-runs.
 
 ## Storing files from an action
 
