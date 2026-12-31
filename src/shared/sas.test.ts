@@ -5,6 +5,7 @@ import {
   generateBlobSasUrl,
   SAS_VERSION,
 } from "./sas.js";
+import type { SasResponseHeaders, UserDelegationKey } from "./sas.js";
 
 // The well-known Azurite development account. Not a secret.
 const accountName = "devstoreaccount1";
@@ -136,6 +137,140 @@ describe("generateBlobSasToken", () => {
     await expect(
       generateBlobSasToken({ ...options, expiresOn: NaN }),
     ).rejects.toThrow("Invalid SAS time");
+  });
+});
+
+describe("generateBlobSasToken with a user delegation key", () => {
+  const userDelegationKey: UserDelegationKey = {
+    signedObjectId: "11111111-1111-1111-1111-111111111111",
+    signedTenantId: "22222222-2222-2222-2222-222222222222",
+    signedStart: "2030-01-01T00:00:00Z",
+    signedExpiry: "2030-01-07T00:00:00Z",
+    signedService: "b",
+    signedVersion: "2022-11-02",
+    value: accountKey, // Any base64 value will do.
+  };
+  const options = {
+    accountName,
+    containerName: "c1",
+    blobName: "photo.png",
+    permissions: "r",
+    expiresOn,
+    userDelegationKey,
+  };
+
+  // Expected signatures were produced by @azure/storage-blob 12.34.0's
+  // generateBlobSASQueryParameters with the same inputs and version.
+  test.each<{
+    permissions: string;
+    blobName: string;
+    startsOn?: Date;
+    headers?: SasResponseHeaders;
+    sig: string;
+  }>([
+    {
+      permissions: "r",
+      blobName: "photo.png",
+      sig: "UetdeHIAgZII6iizZFQVKcztt4KWvMIfdg/pHeDWs2o=",
+    },
+    {
+      permissions: "c",
+      blobName: "users/1/a b+c.png",
+      startsOn: new Date("2030-01-01T00:00:00Z"),
+      sig: "8XxEtS70tvvSCgzZyh9gkCGZRQpV/PYf+32hITIedc0=",
+    },
+    {
+      permissions: "d",
+      blobName: "ünï/côde.txt",
+      sig: "R2XPrSEiuBCcl3ExS5KBem5Fc2057DVadSvMGqpq1ac=",
+    },
+    {
+      permissions: "rcwd",
+      blobName: "x",
+      sig: "TZkCpYWO/BX8oKT2QavyKWHeMprrUwsVYbeIjduYCW8=",
+    },
+    {
+      permissions: "r",
+      blobName: "photo.png",
+      headers: {
+        cacheControl: "no-cache",
+        contentDisposition: 'attachment; filename="a.png"',
+        contentType: "text/plain",
+      },
+      sig: "h0tkBsqO5AXv28CS9Hb4P5cqx16rJTTRSt+l9KB3oII=",
+    },
+  ])(
+    "matches the Azure SDK for $permissions on $blobName",
+    async ({ headers, sig, ...inputs }) => {
+      const token = await generateBlobSasToken({
+        ...options,
+        ...inputs,
+        ...headers,
+      });
+      expect(new URLSearchParams(token).get("sig")).toBe(sig);
+    },
+  );
+
+  test("says which key signed it, without the key itself", async () => {
+    const token = await generateBlobSasToken(options);
+    expect(Object.fromEntries(new URLSearchParams(token))).toEqual({
+      sv: SAS_VERSION,
+      sr: "b",
+      sp: "r",
+      se: "2030-01-02T03:04:05Z",
+      spr: "https",
+      skoid: userDelegationKey.signedObjectId,
+      sktid: userDelegationKey.signedTenantId,
+      skt: userDelegationKey.signedStart,
+      ske: userDelegationKey.signedExpiry,
+      sks: "b",
+      skv: "2022-11-02",
+      sig: expect.any(String),
+    });
+    expect(decodeURIComponent(token)).not.toContain(userDelegationKey.value);
+  });
+
+  test("refuses to sign a URL that outlives the key", async () => {
+    const signUntil = (time: string) =>
+      generateBlobSasToken({ ...options, expiresOn: new Date(time) });
+    await signUntil(userDelegationKey.signedExpiry);
+    await expect(signUntil("2030-01-07T00:00:01Z")).rejects.toThrow(
+      "The URL would outlive its signing key: it expires at " +
+        "2030-01-07T00:00:01Z, but the user delegation key expires at " +
+        "2030-01-07T00:00:00Z",
+    );
+    await expect(
+      generateBlobSasToken({
+        ...options,
+        userDelegationKey: { ...userDelegationKey, signedExpiry: "soon" },
+      }),
+    ).rejects.toThrow("outlive its signing key");
+  });
+
+  test("refuses to sign a URL that starts before the key", async () => {
+    await expect(
+      generateBlobSasToken({
+        ...options,
+        startsOn: new Date("2029-12-31T23:59:59Z"),
+      }),
+    ).rejects.toThrow("valid before its signing key");
+  });
+
+  test("rejects an incomplete or malformed key", async () => {
+    const signWith = (change: Partial<UserDelegationKey>) =>
+      generateBlobSasToken({
+        ...options,
+        userDelegationKey: { ...userDelegationKey, ...change },
+      });
+    await expect(signWith({ signedTenantId: "" })).rejects.toThrow(
+      "userDelegationKey.signedTenantId is required",
+    );
+    await expect(signWith({ value: "" })).rejects.toThrow(
+      "userDelegationKey.value is required",
+    );
+    await expect(signWith({ value: "not base64!" })).rejects.toThrow(
+      "userDelegationKey.value must be base64-encoded",
+    );
   });
 });
 
