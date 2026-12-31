@@ -1,5 +1,6 @@
 import type { Doc, Id } from "./_generated/dataModel.js";
 import type { MutationCtx, QueryCtx } from "./_generated/server.js";
+import type { WithoutSystemFields } from "convex/server";
 
 type KeyedTable = "blobs" | "pendingUploads" | "pendingDeletes";
 
@@ -24,6 +25,19 @@ async function findByKey<Table extends KeyedTable>(
 /** Finds the row for one blob, if it has been synced. */
 export const findBlob = (ctx: QueryCtx, container: string, key: string) =>
   findByKey(ctx, "blobs", container, key);
+
+/** Records a blob's metadata, replacing any existing row for the same key. */
+export async function recordBlob(
+  ctx: MutationCtx,
+  blob: WithoutSystemFields<Doc<"blobs">>,
+) {
+  const existing = await findBlob(ctx, blob.container, blob.key);
+  if (existing) {
+    await ctx.db.replace("blobs", existing._id, blob);
+  } else {
+    await ctx.db.insert("blobs", blob);
+  }
+}
 
 /** Finds the pending upload for one key, if there is one. */
 export const findPendingUpload = (

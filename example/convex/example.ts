@@ -1,5 +1,6 @@
 import { v } from "convex/values";
-import { AzureBlob } from "convex-azure-blob";
+import { AzureBlob, completedUploadValidator } from "convex-azure-blob";
+import type { OnUploadComplete } from "convex-azure-blob";
 import { components, internal } from "./_generated/api.js";
 import type { DataModel } from "./_generated/dataModel.js";
 import { internalMutation, mutation, query } from "./_generated/server.js";
@@ -30,11 +31,15 @@ async function requireOwner(ctx: QueryCtx, key: string) {
   return image;
 }
 
+// The annotation is needed: without it, the types of this file's exports would
+// depend on each other through `internal`.
+const onComplete: OnUploadComplete = internal.example.saveImage;
+
 // The functions the `useUploadFile` hook calls from the browser.
 export const { generateUploadUrl, syncMetadata, getMetadata } =
   azureBlob.clientApi<DataModel>({
     // Checked against the browser's description of the file before upload,
-    // and against what Azure actually stored before `onUpload` runs. A file
+    // and against what Azure actually stored before `onComplete` runs. A file
     // that breaks them is deleted.
     maxSize: MAX_IMAGE_BYTES,
     allowedContentTypes: ["image/*"],
@@ -48,13 +53,7 @@ export const { generateUploadUrl, syncMetadata, getMetadata } =
     },
     checkRead: requireOwner,
     checkDelete: requireOwner,
-    onUpload: async (ctx, blob) => {
-      // Only the user who was issued the upload URL can get here.
-      await ctx.runMutation(internal.example.saveImage, {
-        key: blob.key,
-        owner: await getUserId(ctx),
-      });
-    },
+    onComplete,
   });
 
 /** The current user's images, newest first, with signed URLs to show them. */
@@ -112,11 +111,18 @@ async function findImage(ctx: QueryCtx, key: string) {
     .unique();
 }
 
+/**
+ * Runs in the transaction that completes an upload. `owner` is the user the
+ * upload URL was issued to, the only one who can complete it.
+ */
 export const saveImage = internalMutation({
-  args: { key: v.string(), owner: v.string() },
+  args: completedUploadValidator.fields,
   returns: v.null(),
-  handler: async (ctx, args) => {
-    await ctx.db.insert("images", args);
+  handler: async (ctx, { blob, owner }) => {
+    await ctx.db.insert("images", {
+      key: blob.key,
+      owner: owner ?? "anonymous",
+    });
     return null;
   },
 });

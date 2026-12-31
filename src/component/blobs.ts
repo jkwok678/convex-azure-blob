@@ -2,8 +2,7 @@ import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server.js";
 import type { Doc } from "./_generated/dataModel.js";
-import type { MutationCtx } from "./_generated/server.js";
-import { findBlob, settleKey } from "./lib.js";
+import { findBlob, recordBlob, settleKey } from "./lib.js";
 import { blobFields } from "./schema.js";
 
 const blobValidator = v.object(blobFields);
@@ -21,27 +20,13 @@ function toBlob(doc: Doc<"blobs">) {
  */
 const settleArg = v.optional(v.boolean());
 
-/** Settles the key if asked, then finds its blob row. */
-async function prepare(
-  ctx: MutationCtx,
-  { container, key }: { container: string; key: string },
-  settle: boolean | undefined,
-) {
-  if (settle) await settleKey(ctx, container, key);
-  return await findBlob(ctx, container, key);
-}
-
 /** Records a blob's metadata, replacing any existing row for the same key. */
 export const upsert = mutation({
   args: { ...blobFields, settle: settleArg },
   returns: v.null(),
-  handler: async (ctx, { settle, ...args }) => {
-    const existing = await prepare(ctx, args, settle);
-    if (existing) {
-      await ctx.db.replace("blobs", existing._id, args);
-    } else {
-      await ctx.db.insert("blobs", args);
-    }
+  handler: async (ctx, { settle, ...blob }) => {
+    if (settle) await settleKey(ctx, blob.container, blob.key);
+    await recordBlob(ctx, blob);
     return null;
   },
 });
@@ -126,8 +111,9 @@ export const remove = mutation({
     settle: settleArg,
   },
   returns: v.boolean(),
-  handler: async (ctx, { settle, ...args }) => {
-    const existing = await prepare(ctx, args, settle);
+  handler: async (ctx, { container, key, settle }) => {
+    if (settle) await settleKey(ctx, container, key);
+    const existing = await findBlob(ctx, container, key);
     if (!existing) return false;
     await ctx.db.delete("blobs", existing._id);
     return true;

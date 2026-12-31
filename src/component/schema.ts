@@ -31,6 +31,16 @@ export const uploadLimitFields = {
 /** Data the app attaches to an upload and gets back when it is synced. */
 export const uploadContextValidator = v.record(v.string(), v.any());
 
+/**
+ * What `uploads.complete` passes to the app's `onComplete` mutation: the synced
+ * blob, and the owner and context of the upload it came from.
+ */
+export const completedUploadFields = {
+  blob: v.object(blobFields),
+  owner: v.optional(v.string()),
+  context: v.optional(uploadContextValidator),
+};
+
 /** An upload URL that has been issued but whose blob is not yet synced. */
 export const pendingUploadFields = {
   container: v.string(),
