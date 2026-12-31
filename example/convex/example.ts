@@ -3,12 +3,19 @@ import { AzureBlob, completedUploadValidator } from "convex-azure-blob";
 import type { OnUploadComplete } from "convex-azure-blob";
 import { components, internal } from "./_generated/api.js";
 import type { DataModel } from "./_generated/dataModel.js";
-import { internalMutation, mutation, query } from "./_generated/server.js";
+import {
+  internalAction,
+  internalMutation,
+  mutation,
+  query,
+} from "./_generated/server.js";
 import type { QueryCtx } from "./_generated/server.js";
 import type { Auth } from "convex/server";
 
-// Reads AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_ACCOUNT_KEY and
-// AZURE_STORAGE_CONTAINER from the deployment's environment variables.
+// Reads AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_CONTAINER and either
+// AZURE_STORAGE_ACCOUNT_KEY or the Entra ID settings (AZURE_TENANT_ID,
+// AZURE_CLIENT_ID and AZURE_CLIENT_SECRET) from the deployment's environment
+// variables.
 const azureBlob = new AzureBlob(components.azureBlob);
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -55,6 +62,19 @@ export const { generateUploadUrl, syncMetadata, getMetadata } =
     checkDelete: requireOwner,
     onComplete,
   });
+
+/**
+ * Gets a new Entra ID signing key, daily from `crons.ts`. Does nothing when
+ * using an account key.
+ */
+export const refreshAzureCredentials = internalAction({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    await azureBlob.refreshCredentials(ctx);
+    return null;
+  },
+});
 
 /** The current user's images, newest first, with signed URLs to show them. */
 export const listImages = query({

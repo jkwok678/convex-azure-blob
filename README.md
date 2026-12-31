@@ -15,6 +15,7 @@ your [Convex](https://convex.dev) app.
 - Keep blob metadata (size, content type, ETag) in Convex, where it is reactive
   and queryable.
 - Store files from actions, and delete them.
+- Sign in with an account key or with Microsoft Entra ID.
 - No Azure SDK: it runs in the default Convex runtime.
 
 ```tsx
@@ -40,8 +41,12 @@ Found a bug? Feature request?
    and a container in it. Leave the container's public access level as
    **Private**: this component signs its URLs unless you opt in to
    [public ones](#public-containers-and-cdns).
-2. Copy the account name and one of its
-   [access keys](https://learn.microsoft.com/azure/storage/common/storage-account-keys-manage).
+2. Choose how the component signs in, and set it up:
+   - **Account key**: the simplest. Copy one of the storage account's
+     [access keys](https://learn.microsoft.com/azure/storage/common/storage-account-keys-manage).
+   - **Microsoft Entra ID**: limits access to one container, and works when
+     account keys are disabled. See
+     [Signing in with Entra ID](#signing-in-with-entra-id).
 3. Add a CORS rule for the Blob service so browsers can upload. In the Azure
    portal this is under **Settings → Resource sharing (CORS) → Blob service**:
 
@@ -76,6 +81,9 @@ npx convex env set AZURE_STORAGE_ACCOUNT <account name>
 npx convex env set AZURE_STORAGE_ACCOUNT_KEY <account key>
 npx convex env set AZURE_STORAGE_CONTAINER <container name>
 ```
+
+With Entra ID, set its own [variables](#signing-in-with-entra-id) instead of
+`AZURE_STORAGE_ACCOUNT_KEY`.
 
 ## Installation
 
@@ -447,6 +455,96 @@ other tools are not tracked until you call `azureBlob.syncMetadata(ctx, key)`
 for them from an action. That trusts its caller, so never expose it with a
 client-supplied key; finish browser uploads with `syncUpload` instead.
 
+## Signing in with Entra ID
+
+Instead of the account key, the component can sign in as a Microsoft Entra ID
+app registration that only has access to one container.
+
+1. Create an app registration with a client secret, and the **Storage Blob
+   Delegator** role on the storage account, which lets it request signing keys:
+
+   ```sh
+   ACCOUNT_ID=$(az storage account show --name <account> --query id --output tsv)
+   az ad sp create-for-rbac --name my-app-convex \
+     --role "Storage Blob Delegator" --scopes "$ACCOUNT_ID"
+   ```
+
+   This prints the `appId`, `password` and `tenant` used below. The secret
+   expires after a year unless you pass `--years`.
+
+2. Give it the **Storage Blob Data Contributor** role on the container. Roles
+   can take up to 10 minutes to apply.
+
+   ```sh
+   az role assignment create --assignee <appId> \
+     --role "Storage Blob Data Contributor" \
+     --scope "$ACCOUNT_ID/blobServices/default/containers/<container>"
+   ```
+
+3. Set the environment variables, and remove the account key if it was set,
+   since it takes precedence:
+
+   ```sh
+   npx convex env set AZURE_TENANT_ID <tenant>
+   npx convex env set AZURE_CLIENT_ID <appId>
+   npx convex env set AZURE_CLIENT_SECRET <password>
+   npx convex env remove AZURE_STORAGE_ACCOUNT_KEY
+   ```
+
+4. Refresh the signing key daily:
+
+   ```ts
+   // convex/files.ts
+   export const refreshAzureCredentials = internalAction({
+     args: {},
+     handler: async (ctx) => {
+       await azureBlob.refreshCredentials(ctx);
+     },
+   });
+   ```
+
+   ```ts
+   // convex/crons.ts
+   import { cronJobs } from "convex/server";
+   import { internal } from "./_generated/api";
+
+   const crons = cronJobs();
+   crons.interval(
+     "refresh Azure credentials",
+     { hours: 24 },
+     internal.files.refreshAzureCredentials,
+   );
+   export default crons;
+   ```
+
+   The interval also runs as soon as it is first deployed. If the environment
+   variables were not set by then, run it once yourself:
+   `npx convex run files:refreshAzureCredentials`.
+
+Azure issues signing keys that last up to 7 days. Queries and mutations cannot
+request one, so `refreshCredentials` caches it in the component for them.
+Actions also get a key themselves if it is missing or expired. This has a few
+consequences:
+
+- **URLs cannot outlive the key.** Keep `getUrl`'s `expiresIn` to 2 days or
+  less. A URL can last twice its `expiresIn`, so this still works after two
+  missed refreshes. `getUrl` throws if the URL would last too long.
+- **Each refresh changes your read URLs.** Queries that call `getUrl` re-run,
+  and browsers download cached files again. Once a day is enough.
+- **The cached key is a secret.** It is stored in the component's
+  `delegationKeys` table, so anyone who can view your deployment's data can sign
+  URLs with it until it expires. It grants no more than the app registration's
+  own roles.
+- **Watch the cron for failures**, such as an expired client secret. The last
+  key keeps working for up to 7 days.
+
+To revoke every signing key at once, run
+`az storage account revoke-delegation-keys --name <account> --resource-group <group>`
+and then `refreshCredentials`. URLs signed before that, including those for
+queued deletes and cleanups, stop working.
+
+Convex runs outside Azure, so managed identities are not available to it.
+
 ## Configuration
 
 ```ts
@@ -456,6 +554,11 @@ const azureBlob = new AzureBlob(components.azureBlob, {
   accountKey: "...", // AZURE_STORAGE_ACCOUNT_KEY
   containerName: "...", // AZURE_STORAGE_CONTAINER
   endpoint: "...", // AZURE_STORAGE_ENDPOINT
+  // Instead of accountKey, see "Signing in with Entra ID":
+  tenantId: "...", // AZURE_TENANT_ID
+  clientId: "...", // AZURE_CLIENT_ID
+  clientSecret: "...", // AZURE_CLIENT_SECRET
+  authorityHost: "...", // AZURE_AUTHORITY_HOST
   uploadUrlExpiresIn: 15 * 60, // seconds
   uploadCleanupDelay: 5 * 60, // seconds after an unsynced upload URL expires
   readUrlExpiresIn: 60 * 60, // seconds
@@ -465,8 +568,9 @@ const azureBlob = new AzureBlob(components.azureBlob, {
 
 To use more than one container, create one `AzureBlob` per container.
 
-`endpoint` defaults to `https://<account>.blob.core.windows.net`. Set it for
-sovereign clouds, or for the [Azurite](https://github.com/Azure/Azurite)
+`endpoint` defaults to `https://<account>.blob.core.windows.net`, and
+`authorityHost` to `https://login.microsoftonline.com`. Set them for sovereign
+clouds. Set `endpoint` for the [Azurite](https://github.com/Azure/Azurite)
 emulator:
 
 ```sh
@@ -477,13 +581,17 @@ npx convex env set AZURE_STORAGE_ENDPOINT http://127.0.0.1:10000/devstoreaccount
 
 - **Single-request uploads.** Files are uploaded in one `PUT`, with no retry or
   resume. This suits files up to a few hundred megabytes.
-- **Account key only.** Microsoft Entra ID and managed identities are not
-  supported yet.
 - **Syncs need an action**, because they call Azure.
 
 <!-- END: Include on https://convex.dev/components -->
 
-## Upgrading from 0.1
+## Upgrading
+
+0.3.0 has no breaking changes. If you link uploads to your own tables in
+`onUpload`, move that to `onComplete`; see the
+[changelog](./CHANGELOG.md#upgrading-from-02).
+
+### From 0.1
 
 0.2.0 changes the signatures of `getUrl`, `generateUploadUrl`, `syncMetadata`
 and the `clientApi()` callbacks, and `deleteObject` in `clientApi()` is now a
