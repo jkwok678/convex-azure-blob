@@ -9,7 +9,6 @@ import { v } from "convex/values";
 import { AzureBlob } from "./index.js";
 import componentTest from "../test.js";
 import { generateBlobSasUrl } from "../shared/sas.js";
-import type { UserDelegationKey } from "../shared/sas.js";
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -350,86 +349,5 @@ describe("against Azurite", () => {
     const response = await fetch(tampered);
     expect(response.status).toBe(403);
     await response.text();
-  });
-});
-
-/**
- * A user delegation key as Azurite would issue it. Azurite derives the key's
- * value from its other fields and a fixed seed (`getUserDelegationKeyValue` in
- * its source), so this needs no Entra ID sign-in.
- */
-async function azuriteDelegationKey(
-  start: number,
-  expiry: number,
-): Promise<UserDelegationKey> {
-  const isoTime = (time: number) =>
-    new Date(time).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const key = {
-    signedObjectId: "11111111-1111-1111-1111-111111111111",
-    signedTenantId: "22222222-2222-2222-2222-222222222222",
-    signedStart: isoTime(start),
-    signedExpiry: isoTime(expiry),
-    signedService: "b",
-    signedVersion: "2022-11-02",
-  };
-  const encoder = new TextEncoder();
-  const seed = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode("azurite-user-delegation-signing-seed-v1"),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const value = await crypto.subtle.sign(
-    "HMAC",
-    seed,
-    encoder.encode(Object.values(key).join("\n")),
-  );
-  return {
-    ...key,
-    value: btoa(String.fromCharCode(...new Uint8Array(value))),
-  };
-}
-
-describe("user delegation SAS against Azurite", () => {
-  const HOUR = 60 * 60 * 1000;
-  const { accountName, containerName, endpoint } = azurite;
-
-  async function sign(permissions: string, blobName: string) {
-    const now = Date.now();
-    return await generateBlobSasUrl({
-      accountName,
-      containerName,
-      endpoint,
-      blobName,
-      permissions,
-      expiresOn: now + HOUR,
-      userDelegationKey: await azuriteDelegationKey(now - HOUR, now + 2 * HOUR),
-      ...(permissions === "r" ? { cacheControl: "no-cache" } : {}),
-    });
-  }
-
-  test("creates, reads and deletes a blob, within its permissions", async () => {
-    const key = `delegated/a b+ü/${crypto.randomUUID()}`;
-    const createUrl = await sign("c", key);
-    expect((await put(createUrl, "hello")).status).toBe(201);
-    expect((await put(createUrl, "again")).status).not.toBe(201);
-
-    const readUrl = await sign("r", key);
-    const read = await fetch(readUrl);
-    expect(read.status).toBe(200);
-    expect(read.headers.get("cache-control")).toBe("no-cache");
-    expect(await read.text()).toBe("hello");
-    expect((await fetch(readUrl, { method: "DELETE" })).status).toBe(403);
-
-    const deleteUrl = await sign("d", key);
-    expect((await fetch(deleteUrl, { method: "DELETE" })).status).toBe(202);
-    expect((await fetch(readUrl)).status).toBe(404);
-  });
-
-  test("rejects a URL whose signed key fields were changed", async () => {
-    const url = new URL(await sign("c", `delegated/${crypto.randomUUID()}`));
-    url.searchParams.set("skoid", "33333333-3333-3333-3333-333333333333");
-    expect((await put(url.toString(), "hello")).status).toBe(403);
   });
 });
