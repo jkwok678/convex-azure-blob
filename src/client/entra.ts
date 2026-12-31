@@ -15,9 +15,15 @@ export type EntraCredential = {
 };
 
 /** The longest Azure lets a key last, in milliseconds. */
-export const MAX_KEY_LIFETIME = 7 * 24 * 60 * 60 * 1000;
+const MAX_KEY_LIFETIME = 7 * 24 * 60 * 60 * 1000;
 /** How far Azure's clock may differ from Convex's, in milliseconds. */
 const CLOCK_SKEW = 15 * 60 * 1000;
+
+/** When a key requested at `now` expires, to the second as Azure expects. */
+export function newKeyExpiry(now: number): string {
+  // Short of the limit, in case Azure's clock is behind.
+  return isoTime(now + MAX_KEY_LIFETIME - CLOCK_SKEW);
+}
 
 /** The resource ID is the same for every storage account and cloud. */
 const STORAGE_SCOPE = "https://storage.azure.com/.default";
@@ -32,9 +38,9 @@ export async function requestDelegationKey(
 ): Promise<UserDelegationKey> {
   const token = await signIn(credential);
   const now = Date.now();
-  // Already valid if Azure's clock is behind, and not over the limit either.
+  // In the past, so the key is already valid if Azure's clock is behind.
   const start = isoTime(now - CLOCK_SKEW);
-  const expiry = isoTime(now + MAX_KEY_LIFETIME - CLOCK_SKEW);
+  const expiry = newKeyExpiry(now);
   const response = await fetch(
     `${serviceUrl}/?restype=service&comp=userdelegationkey`,
     {
@@ -42,6 +48,7 @@ export async function requestDelegationKey(
       headers: {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/xml",
+        "x-ms-date": new Date(now).toUTCString(),
         "x-ms-version": SAS_VERSION,
       },
       body:

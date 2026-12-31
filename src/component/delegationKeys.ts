@@ -30,15 +30,14 @@ export const save = mutation({
   returns: v.null(),
   handler: async (ctx, { identity, key }) => {
     const existing = await findKey(ctx, identity);
-    if (!existing) {
+    if (existing) {
+      await ctx.db.replace("delegationKeys", existing._id, {
+        identity,
+        ...key,
+      });
+    } else {
       await ctx.db.insert("delegationKeys", { identity, ...key });
-      return null;
     }
-    // Concurrent refreshes can finish out of order; keep the later key.
-    if (Date.parse(existing.signedExpiry) > Date.parse(key.signedExpiry)) {
-      return null;
-    }
-    await ctx.db.replace("delegationKeys", existing._id, { identity, ...key });
     return null;
   },
 });

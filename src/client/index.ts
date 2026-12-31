@@ -29,7 +29,7 @@ import type {
 } from "../shared/sas.js";
 import { resolveConfig } from "./config.js";
 import type { Config, ConnectionOptions, EntraConfig } from "./config.js";
-import { MAX_KEY_LIFETIME, requestDelegationKey } from "./entra.js";
+import { newKeyExpiry, requestDelegationKey } from "./entra.js";
 import { assertValidLimits, limitViolation } from "./limits.js";
 import type { UploadLimits } from "./limits.js";
 
@@ -187,10 +187,10 @@ const INTERNAL_URL_EXPIRES_IN = 5 * 60;
 
 export class AzureBlob {
   /**
-   * The cached delegation key as each function call first read it, so that
-   * signing many URLs in one query reads it once.
+   * The delegation key each function call is using, read or requested, so that
+   * signing many URLs at once does either only once.
    */
-  private keysRead = new WeakMap<object, Promise<UserDelegationKey | null>>();
+  private keysInUse = new WeakMap<object, Promise<UserDelegationKey | null>>();
 
   constructor(
     public component: ComponentApi,
@@ -240,16 +240,28 @@ export class AzureBlob {
     if (config.entra) await this.refreshKey(ctx, config);
   }
 
-  private async refreshKey(
+  private refreshKey(
     ctx: RunActionCtx,
     config: EntraConfig,
   ): Promise<UserDelegationKey> {
-    const key = await requestDelegationKey(config.entra, serviceUrl(config));
-    await ctx.runMutation(this.component.delegationKeys.save, {
-      identity: keyIdentity(config),
-      key,
-    });
-    this.keysRead.set(ctx, Promise.resolve(key));
+    const request = async () => {
+      const key = await requestDelegationKey(config.entra, serviceUrl(config));
+      await ctx.runMutation(this.component.delegationKeys.save, {
+        identity: keyIdentity(config),
+        key,
+      });
+      return key;
+    };
+    return this.useKey(ctx, request());
+  }
+
+  /** Shares a key with the rest of the function call, unless it fails. */
+  private useKey<Key extends UserDelegationKey | null>(
+    ctx: object,
+    key: Promise<Key>,
+  ): Promise<Key> {
+    this.keysInUse.set(ctx, key);
+    key.catch(() => this.keysInUse.delete(ctx));
     return key;
   }
 
@@ -259,26 +271,29 @@ export class AzureBlob {
     config: EntraConfig,
     expiresOn: number,
   ): Promise<UserDelegationKey> {
-    let read = this.keysRead.get(ctx);
-    if (!read) {
-      read = ctx.runQuery(this.component.delegationKeys.load, {
-        identity: keyIdentity(config),
-      });
-      this.keysRead.set(ctx, read);
-      // Let an action try again if the read failed.
-      read.catch(() => this.keysRead.delete(ctx));
-    }
-    const cached = await read;
-    if (cached && lastsUntil(cached, expiresOn)) return cached;
+    const inUse =
+      this.keysInUse.get(ctx) ??
+      this.useKey(
+        ctx,
+        ctx.runQuery(this.component.delegationKeys.load, {
+          identity: keyIdentity(config),
+        }),
+      );
+    const cached = await inUse;
+    if (cached && expiresOn <= Date.parse(cached.signedExpiry)) return cached;
     // A new key would not last long enough either, so do not ask for one.
-    if (expiresOn > Date.now() + MAX_KEY_LIFETIME) {
+    if (expiresOn > Date.parse(newKeyExpiry(Date.now()))) {
       throw new Error(
-        "Azure limits URLs signed with Entra ID to 7 days, but this needs " +
-          `one that lasts until ${new Date(expiresOn).toISOString()}. ` +
-          "Use a shorter expiresIn",
+        "Entra ID signing keys last just under 7 days, but this needs one " +
+          `until ${new Date(expiresOn).toISOString()}. Use a shorter expiresIn`,
       );
     }
-    if (isActionCtx(ctx)) return await this.refreshKey(ctx, config);
+    if (isActionCtx(ctx)) {
+      // If another call in this action got there first, use its key.
+      return this.keysInUse.get(ctx) === inUse
+        ? await this.refreshKey(ctx, config)
+        : await this.delegationKey(ctx, config, expiresOn);
+    }
     throw new Error(
       (cached
         ? `The Entra ID signing key expires at ${cached.signedExpiry}, but ` +
@@ -376,7 +391,8 @@ export class AzureBlob {
   /**
    * Generates a read-only URL for a blob. Signed locally, so it is safe to
    * call in a query. With Entra ID, `refreshCredentials` must have run first,
-   * and `expiresIn` can be at most about 3 days.
+   * and `expiresIn` should be at most 2 days, since the URL cannot outlive the
+   * signing key.
    *
    * The expiry is rounded up to a multiple of `expiresIn`, so repeated calls
    * return the same URL until the window rolls over. That keeps URLs stable
@@ -467,7 +483,6 @@ export class AzureBlob {
         claimedAt,
         succeeded,
       });
-    let succeeded = false;
     try {
       const blob = await this.readProperties(ctx, key);
       if (!blob) throw new ConvexError(`Blob not found in Azure: ${key}`);
@@ -500,11 +515,13 @@ export class AzureBlob {
           blob,
           onComplete: await createFunctionHandle(onComplete),
         });
+      } else {
+        await release(true);
       }
-      succeeded = true;
       return blob;
-    } finally {
-      await release(succeeded);
+    } catch (error) {
+      await release(false);
+      throw error;
     }
   }
 
@@ -785,10 +802,6 @@ function isActionCtx(ctx: RunQueryCtx): ctx is RunActionCtx {
 function keyIdentity(config: EntraConfig): string {
   const { tenantId, clientId } = config.entra;
   return [serviceUrl(config), tenantId, clientId].join(" ");
-}
-
-function lastsUntil(key: UserDelegationKey, time: number): boolean {
-  return time <= Date.parse(key.signedExpiry);
 }
 
 function internalExpiry(): number {

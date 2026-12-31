@@ -232,21 +232,21 @@ describe("onComplete", () => {
     await expectConsistent(t, args.key, false);
   });
 
-  // A sync makes three mutations: claim, complete and release.
-  const crashes = [1, 2, 3].flatMap((at) =>
+  // A sync makes two mutations: claim and complete.
+  const crashes = [1, 2].flatMap((at) =>
     [false, true].map((committed) => ({ at, committed })),
   );
 
   test("a sync makes the mutations the crash tests cover", async () => {
     const t = asUser();
     await t.action(api.files.mortalSync, await upload(t));
-    expect(mutationsRun).toBe(3);
+    expect(mutationsRun).toBe(2);
   });
 
   describe.each(crashes)(
     "when the action dies at mutation $at (committed: $committed)",
     (where) => {
-      const completed = where.at === 3 || (where.at === 2 && where.committed);
+      const completed = where.at === 2 && where.committed;
 
       test("cleanup never deletes a blob the app has linked", async () => {
         const t = asUser();
