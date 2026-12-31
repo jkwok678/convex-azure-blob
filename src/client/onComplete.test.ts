@@ -111,7 +111,7 @@ const { api, createTest } = app.defineModules({
       returns: v.null(),
       handler: async (ctx, args) => {
         for (const old of await ctx.db.query("files").collect()) {
-          await ctx.db.delete(old._id);
+          await ctx.db.delete("files", old._id);
           await azureBlob.deleteObject(ctx, old.blob.key);
         }
         await ctx.db.insert("files", args);
