@@ -131,13 +131,19 @@ export function blobPath(blobName: string): string {
   return blobName.split("/").map(encodeURIComponent).join("/");
 }
 
-/** The unsigned URL of a blob. */
-export function blobUrl(location: BlobLocation): string {
-  const endpoint = (
+/** The storage account's blob endpoint, without a trailing slash. */
+export function serviceUrl(
+  location: Pick<BlobLocation, "accountName" | "endpoint">,
+): string {
+  return (
     location.endpoint ?? `https://${location.accountName}.blob.core.windows.net`
   ).replace(/\/+$/, "");
+}
+
+/** The unsigned URL of a blob. */
+export function blobUrl(location: BlobLocation): string {
   const container = encodeURIComponent(location.containerName);
-  return `${endpoint}/${container}/${blobPath(location.blobName)}`;
+  return `${serviceUrl(location)}/${container}/${blobPath(location.blobName)}`;
 }
 
 /** Generates the SAS query string (without a leading `?`) for one blob. */
