@@ -267,7 +267,6 @@ export const generateAvatarUploadUrl = mutation({
       key: `avatars/${userId}/${crypto.randomUUID()}`,
       maxSize: 1024 * 1024,
       owner: userId,
-      context: { userId },
     });
   },
 });
@@ -285,8 +284,8 @@ export const syncAvatar = action({
 // Points the user at the new avatar and deletes the one it replaces.
 export const setAvatar = internalMutation({
   args: completedUploadValidator.fields,
-  handler: async (ctx, { blob, context }) => {
-    const user = await ctx.db.get("users", context!.userId as Id<"users">);
+  handler: async (ctx, { blob, owner }) => {
+    const user = await ctx.db.get("users", owner as Id<"users">);
     if (!user) throw new Error("User not found");
     await ctx.db.patch("users", user._id, { avatarKey: blob.key });
     if (user.avatarKey) await azureBlob.deleteObject(ctx, user.avatarKey);

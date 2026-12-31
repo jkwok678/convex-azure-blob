@@ -467,7 +467,6 @@ export class AzureBlob {
         claimedAt,
         succeeded,
       });
-    let succeeded = false;
     try {
       const blob = await this.readProperties(ctx, key);
       if (!blob) throw new ConvexError(`Blob not found in Azure: ${key}`);
@@ -500,11 +499,13 @@ export class AzureBlob {
           blob,
           onComplete: await createFunctionHandle(onComplete),
         });
+      } else {
+        await release(true);
       }
-      succeeded = true;
       return blob;
-    } finally {
-      await release(succeeded);
+    } catch (error) {
+      await release(false);
+      throw error;
     }
   }
 
