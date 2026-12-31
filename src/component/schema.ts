@@ -88,6 +88,21 @@ export const pendingDeleteFields = {
   jobId: v.optional(v.id("_scheduled_functions")),
 };
 
+/**
+ * A user delegation key, which signs URLs on behalf of an Entra ID identity.
+ * The fields are those of `UserDelegationKey` in `shared/sas.ts`.
+ */
+export const delegationKeyFields = {
+  signedObjectId: v.string(),
+  signedTenantId: v.string(),
+  signedStart: v.string(),
+  signedExpiry: v.string(),
+  signedService: v.string(),
+  signedVersion: v.string(),
+  /** The signing key. A secret, valid until `signedExpiry`. */
+  value: v.string(),
+};
+
 export default defineSchema({
   blobs: defineTable(blobFields).index("by_container_and_key", [
     "container",
@@ -100,4 +115,10 @@ export default defineSchema({
   pendingDeletes: defineTable(pendingDeleteFields)
     .index("by_container_and_key", ["container", "key"])
     .index("by_container_status_and_key", ["container", "status", "key"]),
+  /** The current key for each storage account and app registration. */
+  delegationKeys: defineTable({
+    /** The blob endpoint, tenant ID and client ID, separated by spaces. */
+    identity: v.string(),
+    ...delegationKeyFields,
+  }).index("by_identity", ["identity"]),
 });

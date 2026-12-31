@@ -21,8 +21,15 @@ import {
   completedUploadFields,
   uploadContextValidator,
 } from "../component/schema.js";
-import { blobPath, generateBlobSasUrl } from "../shared/sas.js";
-import type { BlobSasPermission, SasResponseHeaders } from "../shared/sas.js";
+import { blobPath, generateBlobSasUrl, serviceUrl } from "../shared/sas.js";
+import type {
+  BlobSasPermission,
+  SasResponseHeaders,
+  UserDelegationKey,
+} from "../shared/sas.js";
+import { resolveConfig } from "./config.js";
+import type { Config, ConnectionOptions, EntraConfig } from "./config.js";
+import { MAX_KEY_LIFETIME, requestDelegationKey } from "./entra.js";
 import { assertValidLimits, limitViolation } from "./limits.js";
 import type { UploadLimits } from "./limits.js";
 
@@ -33,19 +40,7 @@ const blobMetadataValidator = v.object(blobFields);
 /** What the component knows about one blob. */
 export type BlobMetadata = Infer<typeof blobMetadataValidator>;
 
-export type AzureBlobOptions = {
-  /** Storage account name. Defaults to `AZURE_STORAGE_ACCOUNT`. */
-  accountName?: string;
-  /** Base64 storage account key. Defaults to `AZURE_STORAGE_ACCOUNT_KEY`. */
-  accountKey?: string;
-  /** Container name. Defaults to `AZURE_STORAGE_CONTAINER`. */
-  containerName?: string;
-  /**
-   * Blob service endpoint. Defaults to `AZURE_STORAGE_ENDPOINT`, then to
-   * `https://<accountName>.blob.core.windows.net`. Set this for Azurite or
-   * sovereign clouds.
-   */
-  endpoint?: string;
+export type AzureBlobOptions = ConnectionOptions & {
   /** How long upload URLs stay valid, in seconds. Defaults to 15 minutes. */
   uploadUrlExpiresIn?: number;
   /**
@@ -190,14 +185,13 @@ const DEFAULT_READ_URL_EXPIRES_IN = 60 * 60;
 /** Lifetime of the URLs this library signs for its own requests, in seconds. */
 const INTERNAL_URL_EXPIRES_IN = 5 * 60;
 
-type Config = {
-  accountName: string;
-  accountKey: string;
-  containerName: string;
-  endpoint?: string;
-};
-
 export class AzureBlob {
+  /**
+   * The cached delegation key as each function call first read it, so that
+   * signing many URLs in one query reads it once.
+   */
+  private keysRead = new WeakMap<object, Promise<UserDelegationKey | null>>();
+
   constructor(
     public component: ComponentApi,
     public options: AzureBlobOptions = {},
@@ -208,28 +202,7 @@ export class AzureBlob {
    * that needs it, not module load (which would break `convex dev`).
    */
   private config(): Config {
-    const { options } = this;
-    const settings = [
-      { envVar: "AZURE_STORAGE_ACCOUNT", option: options.accountName },
-      { envVar: "AZURE_STORAGE_ACCOUNT_KEY", option: options.accountKey },
-      { envVar: "AZURE_STORAGE_CONTAINER", option: options.containerName },
-    ].map(({ envVar, option }) => ({
-      envVar,
-      value: option ?? process.env[envVar] ?? "",
-    }));
-    const missing = settings.filter(({ value }) => !value);
-    if (missing.length > 0) {
-      const names = missing.map(({ envVar }) => envVar).join(", ");
-      throw new Error(
-        `Azure Blob Storage is not configured. Set ${names} ` +
-          "with `npx convex env set`, or pass the values to `new AzureBlob()`.",
-      );
-    }
-    const [accountName, accountKey, containerName] = settings.map(
-      ({ value }) => value,
-    );
-    const endpoint = options.endpoint ?? process.env.AZURE_STORAGE_ENDPOINT;
-    return { accountName, accountKey, containerName, endpoint };
+    return resolveConfig(this.options);
   }
 
   /** The container this client reads from and writes to. */
@@ -237,14 +210,102 @@ export class AzureBlob {
     return this.config().containerName;
   }
 
+  /**
+   * Gets a new Entra ID signing key and caches it in the component. Must be
+   * called from an action. Does nothing when using an account key.
+   *
+   * Queries and mutations sign with the cached key, because they cannot
+   * request one, so run this before their first use and daily after that:
+   *
+   * ```ts
+   * // convex/files.ts
+   * export const refreshAzureCredentials = internalAction({
+   *   args: {},
+   *   handler: async (ctx) => await azureBlob.refreshCredentials(ctx),
+   * });
+   *
+   * // convex/crons.ts. An interval also runs as soon as it is deployed.
+   * crons.interval(
+   *   "refresh Azure credentials",
+   *   { hours: 24 },
+   *   internal.files.refreshAzureCredentials,
+   * );
+   * ```
+   *
+   * Keys last 7 days, so a daily refresh leaves room for some to fail. Actions
+   * also refresh the key when they find it missing or expired.
+   */
+  async refreshCredentials(ctx: RunActionCtx): Promise<void> {
+    const config = this.config();
+    if (config.entra) await this.refreshKey(ctx, config);
+  }
+
+  private async refreshKey(
+    ctx: RunActionCtx,
+    config: EntraConfig,
+  ): Promise<UserDelegationKey> {
+    const key = await requestDelegationKey(config.entra, serviceUrl(config));
+    await ctx.runMutation(this.component.delegationKeys.save, {
+      identity: keyIdentity(config),
+      key,
+    });
+    this.keysRead.set(ctx, Promise.resolve(key));
+    return key;
+  }
+
+  /** Returns a delegation key that lasts until `expiresOn`, or throws. */
+  private async delegationKey(
+    ctx: RunQueryCtx,
+    config: EntraConfig,
+    expiresOn: number,
+  ): Promise<UserDelegationKey> {
+    let read = this.keysRead.get(ctx);
+    if (!read) {
+      read = ctx.runQuery(this.component.delegationKeys.load, {
+        identity: keyIdentity(config),
+      });
+      this.keysRead.set(ctx, read);
+      // Let an action try again if the read failed.
+      read.catch(() => this.keysRead.delete(ctx));
+    }
+    const cached = await read;
+    if (cached && lastsUntil(cached, expiresOn)) return cached;
+    // A new key would not last long enough either, so do not ask for one.
+    if (expiresOn > Date.now() + MAX_KEY_LIFETIME) {
+      throw new Error(
+        "Azure limits URLs signed with Entra ID to 7 days, but this needs " +
+          `one that lasts until ${new Date(expiresOn).toISOString()}. ` +
+          "Use a shorter expiresIn",
+      );
+    }
+    if (isActionCtx(ctx)) return await this.refreshKey(ctx, config);
+    throw new Error(
+      (cached
+        ? `The Entra ID signing key expires at ${cached.signedExpiry}, but ` +
+          `this needs one until ${new Date(expiresOn).toISOString()}. `
+        : "There is no Entra ID signing key yet. ") +
+        "Queries and mutations cannot request one: call " +
+        "`refreshCredentials(ctx)` in an action, from a daily cron",
+    );
+  }
+
   private async signedUrl(
+    ctx: RunQueryCtx,
     key: string,
     permissions: BlobSasPermission | "rd",
     expiresOn: number,
     extra?: SasResponseHeaders & { startsOn?: number },
   ): Promise<string> {
+    const config = this.config();
+    const { accountName, containerName, endpoint } = config;
+    const credential = config.entra
+      ? { userDelegationKey: await this.delegationKey(ctx, config, expiresOn) }
+      : { accountKey: config.accountKey };
     return await generateBlobSasUrl({
-      ...this.config(),
+      accountName,
+      containerName,
+      endpoint,
+      ...credential,
       ...extra,
       blobName: key,
       permissions,
@@ -286,10 +347,11 @@ export class AzureBlob {
     }
     const expiresAt = Date.now() + expiresIn * 1000;
     const cleanupAt = expiresAt + cleanupDelay * 1000;
-    const url = await this.signedUrl(key, "c", expiresAt);
+    const url = await this.signedUrl(ctx, key, "c", expiresAt);
     // Handed to the cleanup job, so it is only valid from just before the
     // cleanup is due, never while the upload URL is.
     const cleanupUrl = await this.signedUrl(
+      ctx,
       key,
       "rd",
       cleanupAt + CLEANUP_URL_GRACE * 1000,
@@ -313,7 +375,8 @@ export class AzureBlob {
 
   /**
    * Generates a read-only URL for a blob. Signed locally, so it is safe to
-   * call in a query.
+   * call in a query. With Entra ID, `refreshCredentials` must have run first,
+   * and `expiresIn` can be at most about 3 days.
    *
    * The expiry is rounded up to a multiple of `expiresIn`, so repeated calls
    * return the same URL until the window rolls over. That keeps URLs stable
@@ -323,12 +386,11 @@ export class AzureBlob {
    * With `publicBaseUrl` set, returns an unsigned URL that never expires, and
    * the other options are rejected because only a signed URL can carry them.
    *
-   * @param ctx Any Convex function context. Unused today; reserved so that
-   * signing with Entra ID can read cached credentials without another
-   * breaking change.
+   * @param ctx Any Convex function context, used to read the cached Entra ID
+   * signing key.
    */
   async getUrl(
-    _ctx: RunQueryCtx,
+    ctx: RunQueryCtx,
     key: string,
     options: GetUrlOptions = {},
   ): Promise<string> {
@@ -356,7 +418,7 @@ export class AzureBlob {
     if (!(expiresIn > 0)) throw new Error("expiresIn must be positive");
     const windowMs = expiresIn * 1000;
     const expiresOn = (Math.floor(Date.now() / windowMs) + 2) * windowMs;
-    return await this.signedUrl(key, "r", expiresOn, headers);
+    return await this.signedUrl(ctx, key, "r", expiresOn, headers);
   }
 
   /**
@@ -407,14 +469,14 @@ export class AzureBlob {
       });
     let succeeded = false;
     try {
-      const blob = await this.readProperties(key);
+      const blob = await this.readProperties(ctx, key);
       if (!blob) throw new ConvexError(`Blob not found in Azure: ${key}`);
       const violation = limitViolation(blob, limits, {
         requireContentType: true,
       });
       if (violation) {
         try {
-          await this.deleteFromAzure(key, blob.etag);
+          await this.deleteFromAzure(ctx, key, blob.etag);
           await ctx.runMutation(this.component.blobs.remove, {
             container: blob.container,
             key,
@@ -455,7 +517,7 @@ export class AzureBlob {
    * will not delete it. To finish a browser upload, use `syncUpload`.
    */
   async syncMetadata(ctx: RunActionCtx, key: string): Promise<BlobMetadata> {
-    const blob = await this.readProperties(key);
+    const blob = await this.readProperties(ctx, key);
     if (!blob) {
       await ctx.runMutation(this.component.blobs.remove, {
         container: this.containerName,
@@ -471,8 +533,11 @@ export class AzureBlob {
   }
 
   /** Reads a blob's properties from Azure, or null if it does not exist. */
-  private async readProperties(key: string): Promise<BlobMetadata | null> {
-    const url = await this.signedUrl(key, "r", internalExpiry());
+  private async readProperties(
+    ctx: RunActionCtx,
+    key: string,
+  ): Promise<BlobMetadata | null> {
+    const url = await this.signedUrl(ctx, key, "r", internalExpiry());
     const response = await fetch(url, { method: "HEAD" });
     if (response.status === 404) return null;
     if (!response.ok) throw azureError("read properties of", key, response);
@@ -533,7 +598,7 @@ export class AzureBlob {
       options?.type ||
       (data instanceof Blob && data.type) ||
       "application/octet-stream";
-    const url = await this.signedUrl(key, "w", internalExpiry());
+    const url = await this.signedUrl(ctx, key, "w", internalExpiry());
     const response = await fetch(url, {
       method: "PUT",
       headers: { "x-ms-blob-type": "BlockBlob", "Content-Type": type },
@@ -559,8 +624,9 @@ export class AzureBlob {
    */
   async deleteObject(ctx: RunMutationCtx, key: string): Promise<void> {
     const container = this.containerName;
-    if (!("runAction" in ctx)) {
+    if (!isActionCtx(ctx)) {
       const url = await this.signedUrl(
+        ctx,
         key,
         "d",
         Date.now() + DELETE_URL_EXPIRES_IN * 1000,
@@ -572,7 +638,7 @@ export class AzureBlob {
       });
       return;
     }
-    await this.deleteFromAzure(key);
+    await this.deleteFromAzure(ctx, key);
     await ctx.runMutation(this.component.blobs.remove, {
       container,
       key,
@@ -598,8 +664,12 @@ export class AzureBlob {
    * Deletes a blob from Azure, succeeding if it is already gone. With an
    * `etag`, only deletes that version of the blob.
    */
-  private async deleteFromAzure(key: string, etag?: string): Promise<void> {
-    const url = await this.signedUrl(key, "d", internalExpiry());
+  private async deleteFromAzure(
+    ctx: RunActionCtx,
+    key: string,
+    etag?: string,
+  ): Promise<void> {
+    const url = await this.signedUrl(ctx, key, "d", internalExpiry());
     const response = await fetch(url, {
       method: "DELETE",
       ...(etag ? { headers: { "If-Match": etag } } : {}),
@@ -704,6 +774,21 @@ export class AzureBlob {
       }),
     };
   }
+}
+
+/** Actions can fetch, which queries and mutations cannot. */
+function isActionCtx(ctx: RunQueryCtx): ctx is RunActionCtx {
+  return "runAction" in ctx;
+}
+
+/** What a cached delegation key is for: one app signing in to one account. */
+function keyIdentity(config: EntraConfig): string {
+  const { tenantId, clientId } = config.entra;
+  return [serviceUrl(config), tenantId, clientId].join(" ");
+}
+
+function lastsUntil(key: UserDelegationKey, time: number): boolean {
+  return time <= Date.parse(key.signedExpiry);
 }
 
 function internalExpiry(): number {

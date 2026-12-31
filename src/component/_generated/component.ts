@@ -90,6 +90,41 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    delegationKeys: {
+      load: FunctionReference<
+        "query",
+        "internal",
+        { identity: string },
+        {
+          signedExpiry: string;
+          signedObjectId: string;
+          signedService: string;
+          signedStart: string;
+          signedTenantId: string;
+          signedVersion: string;
+          value: string;
+        } | null,
+        Name
+      >;
+      save: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          identity: string;
+          key: {
+            signedExpiry: string;
+            signedObjectId: string;
+            signedService: string;
+            signedStart: string;
+            signedTenantId: string;
+            signedVersion: string;
+            value: string;
+          };
+        },
+        null,
+        Name
+      >;
+    };
     deletes: {
       enqueue: FunctionReference<
         "mutation",
