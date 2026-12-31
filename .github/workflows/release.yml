@@ -75,8 +75,8 @@ jobs:
           pnpm exec convex init
           pnpm run release:check
 
-      # pnpm cannot stage, so npm packs and uploads. The dist-tag is fixed now
-      # but only moves when the staged version is approved.
+      # npm packs and uploads here, though pnpm can stage too. The dist-tag is
+      # fixed now but only moves when the staged version is approved.
       - name: Stage
         env:
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
@@ -92,6 +92,6 @@ jobs:
             echo
             echo "Approve it under **Staged Packages** on"
             echo "[npmjs.com](https://www.npmjs.com/package/convex-azure-blob),"
-            echo "or with \`npm stage list\` and \`npm stage approve <stage-id>\`."
+            echo "or with \`pnpm stage list convex-azure-blob\` and \`pnpm stage approve <stage-id>\`."
             echo "It will then be tagged \`$DIST_TAG\`."
           } >> "$GITHUB_STEP_SUMMARY"

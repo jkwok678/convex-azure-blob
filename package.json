@@ -34,11 +34,12 @@
     "test:coverage": "vitest run --coverage --coverage.reporter=text",
     "prepare": "pnpm run build",
     "release:check": "pnpm install --frozen-lockfile && pnpm run build:clean && pnpm run test && pnpm run test:integration && pnpm run lint && pnpm run fallow && pnpm run typecheck",
-    "alpha": "pnpm run release:check && pnpm version prerelease --preid alpha && git push --follow-tags",
+    "alpha": "pnpm run release:check && pnpm version prerelease --preid alpha --no-git-tag-version",
     "release": "echo 'Choose the bump: pnpm run release:patch, release:minor or release:major' && exit 1",
-    "release:patch": "pnpm run release:check && pnpm version patch && git push --follow-tags",
-    "release:minor": "pnpm run release:check && pnpm version minor && git push --follow-tags",
-    "release:major": "pnpm run release:check && pnpm version major && git push --follow-tags"
+    "release:patch": "pnpm run release:check && pnpm version patch --no-git-tag-version",
+    "release:minor": "pnpm run release:check && pnpm version minor --no-git-tag-version",
+    "release:major": "pnpm run release:check && pnpm version major --no-git-tag-version",
+    "release:tag": "git switch main && git pull --ff-only && tag=v$(node -p 'require(\"./package.json\").version') && git tag -a $tag -m $tag && git push origin $tag"
   },
   "files": [
     "dist",
